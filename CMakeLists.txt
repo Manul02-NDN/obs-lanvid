@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(obs-lanvid
-  VERSION 1.0.0
-  DESCRIPTION "Cross-platform OBS Studio plugin for the LanVid Video Protocol (v3.0.0)"
+  VERSION 3.1.0
+  DESCRIPTION "Cross-platform OBS Studio plugin for the LanVid Video Protocol (v3.1.0)"
   LANGUAGES C CXX
 )
 
@@ -16,7 +16,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(OBS_LANVID_BUILD_PLUGIN   "Build OBS Studio plugin module (obs-lanvid)" ON)
 option(OBS_LANVID_BUILD_PREVIEW  "Build standalone Qt6 UI preview app (no OBS runtime required)" ON)
-option(OBS_LANVID_ENABLE_SDK     "Link live LanVidSDK v3.0.0 backend" ON)
+option(OBS_LANVID_ENABLE_SDK     "Link live LanVidSDK v3.1.0 backend" ON)
 option(OBS_LANVID_BUILD_TESTS    "Build live UDP loopback & integration tests" ON)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")

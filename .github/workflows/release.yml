@@ -1,0 +1,232 @@
+name: Release obs-lanvid Plugin
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      v: ${{ steps.ver.outputs.v }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        run: |
+          V="$(sed -n 's/^[[:space:]]*VERSION[[:space:]]*\([0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)"
+          echo "v=$V" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v$V" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match CMakeLists.txt VERSION v$V" >&2
+            exit 1
+          fi
+
+  release-macos:
+    needs: version
+    runs-on: macos-15
+    env:
+      V: ${{ needs.version.outputs.v }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/lanvid
+          path: .deps/lanvid-src
+      - name: Install tools & fetch OBS 31.1.1 + Qt6
+        run: |
+          brew install ninja
+          mkdir -p .deps/qt6 .deps/obs-studio-src
+          curl -fsSL https://github.com/obsproject/obs-deps/releases/download/2025-07-11/macos-deps-qt6-2025-07-11-universal.tar.xz | tar -xJ -C .deps/qt6
+          curl -fsSL https://github.com/obsproject/obs-studio/archive/refs/tags/31.1.1.tar.gz | tar -xz --strip-components=1 -C .deps/obs-studio-src obs-studio-31.1.1/libobs obs-studio-31.1.1/frontend/api
+          curl -fsSL https://github.com/obsproject/obs-studio/releases/download/31.1.1/OBS-Studio-31.1.1-macOS-Apple.dmg -o /tmp/obs.dmg
+          hdiutil attach /tmp/obs.dmg -nobrowse -mountpoint /tmp/obs-mnt
+      - name: Build LanVid Video SDK
+        run: |
+          cmake -S .deps/lanvid-src -B .deps/lanvid-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLANVID_SDK_COMPONENTS=VIDEO \
+            -DLANVID_SDK_CORE_ONLY=ON \
+            -DLANVID_BUILD_SHARED=ON \
+            -DLANVID_BUILD_TESTS=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/.deps/lanvid-sdk"
+          cmake --build .deps/lanvid-build --parallel
+          cmake --install .deps/lanvid-build
+      - name: Build, Test & Package macOS Plugin Installer (.pkg + .zip)
+        run: |
+          cmake -S . -B build-macos -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DOBS_APP_PATH=/tmp/obs-mnt/OBS.app \
+            -DOBS_LANVID_ENABLE_SDK=ON \
+            -DLANVID_SDK_DIR="$PWD/.deps/lanvid-sdk"
+          cmake --build build-macos --parallel
+          ctest --test-dir build-macos --output-on-failure
+
+          mkdir -p dist/pkgroot/Library/Application\ Support/obs-studio/plugins
+          cp -R build-macos/obs-lanvid.plugin "dist/pkgroot/Library/Application Support/obs-studio/plugins/"
+          pkgbuild --root dist/pkgroot \
+            --identifier com.lanvid.obs-lanvid \
+            --version "$V" \
+            --install-location "/" \
+            "dist/obs-lanvid-v${V}-macOS-arm64.pkg"
+
+          mkdir -p dist/macos-zip
+          cp -R build-macos/obs-lanvid.plugin dist/macos-zip/
+          cp README.md dist/macos-zip/
+          cat > dist/macos-zip/Install_obs-lanvid.command <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(cd "$(dirname "$0")" && pwd)"
+          DST="$HOME/Library/Application Support/obs-studio/plugins"
+          mkdir -p "$DST"
+          rm -rf "$DST/obs-lanvid.plugin"
+          cp -R "$HERE/obs-lanvid.plugin" "$DST/"
+          echo "[OK] Installed obs-lanvid.plugin to $DST"
+          EOF
+          chmod +x dist/macos-zip/Install_obs-lanvid.command
+          (cd dist/macos-zip && ditto -c -k --sequesterRsrc . "../obs-lanvid-v${V}-macOS-arm64.zip")
+      - name: Detach OBS DMG
+        if: always()
+        run: hdiutil detach /tmp/obs-mnt -force || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obs-lanvid-macos
+          path: |
+            dist/obs-lanvid-v${{ needs.version.outputs.v }}-macOS-arm64.pkg
+            dist/obs-lanvid-v${{ needs.version.outputs.v }}-macOS-arm64.zip
+          if-no-files-found: error
+
+  release-linux:
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      V: ${{ needs.version.outputs.v }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/lanvid
+          path: .deps/lanvid-src
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config qt6-base-dev libobs-dev libavcodec-dev libavutil-dev
+      - name: Build LanVid Video SDK
+        run: |
+          cmake -S .deps/lanvid-src -B .deps/lanvid-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLANVID_SDK_COMPONENTS=VIDEO \
+            -DLANVID_SDK_CORE_ONLY=ON \
+            -DLANVID_BUILD_SHARED=ON \
+            -DLANVID_BUILD_TESTS=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/.deps/lanvid-sdk"
+          cmake --build .deps/lanvid-build --parallel
+          cmake --install .deps/lanvid-build
+      - name: Build, Test & Package Linux Plugin (.tar.gz)
+        run: |
+          cmake --preset linux-x86_64 -DOBS_LANVID_ENABLE_SDK=ON -DLANVID_SDK_DIR="$PWD/.deps/lanvid-sdk"
+          cmake --build --preset linux-x86_64 --parallel
+          ctest --test-dir build-linux --output-on-failure
+          mkdir -p "dist/obs-lanvid-v${V}-linux-x86_64"
+          cmake --install build-linux --prefix "dist/obs-lanvid-v${V}-linux-x86_64"
+          cp build-linux/lanvid_obs_ui_preview "dist/obs-lanvid-v${V}-linux-x86_64/"
+          cp README.md "dist/obs-lanvid-v${V}-linux-x86_64/"
+          cat > "dist/obs-lanvid-v${V}-linux-x86_64/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(cd "$(dirname "$0")" && pwd)"
+          DST="$HOME/.config/obs-studio/plugins/obs-lanvid"
+          mkdir -p "$DST/bin/64bit" "$DST/data"
+          find "$HERE" -name "obs-lanvid.so" -exec cp {} "$DST/bin/64bit/" \;
+          cp -R "$HERE"/share/obs/obs-plugins/obs-lanvid/* "$DST/data/"
+          echo "[OK] Installed obs-lanvid to $DST"
+          EOF
+          chmod +x "dist/obs-lanvid-v${V}-linux-x86_64/install.sh"
+          tar -czf "dist/obs-lanvid-v${V}-Linux-x86_64.tar.gz" -C dist "obs-lanvid-v${V}-linux-x86_64"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obs-lanvid-linux
+          path: dist/obs-lanvid-v${{ needs.version.outputs.v }}-Linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  release-windows:
+    needs: version
+    runs-on: windows-2022
+    env:
+      V: ${{ needs.version.outputs.v }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/lanvid
+          path: .deps/lanvid-src
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Fetch obs-deps Qt6
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path .deps/qt6 | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/obsproject/obs-deps/releases/download/2025-07-11/windows-deps-qt6-2025-07-11-x64.zip" -OutFile .deps/qt6.zip
+          Expand-Archive -Path .deps/qt6.zip -DestinationPath .deps/qt6 -Force
+      - name: Build LanVid Video SDK
+        shell: pwsh
+        run: |
+          cmake -S .deps/lanvid-src -B .deps/lanvid-build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DLANVID_SDK_COMPONENTS=VIDEO `
+            -DLANVID_SDK_CORE_ONLY=ON `
+            -DLANVID_BUILD_SHARED=ON `
+            -DLANVID_BUILD_TESTS=OFF `
+            "-DCMAKE_INSTALL_PREFIX=$PWD/.deps/lanvid-sdk"
+          cmake --build .deps/lanvid-build --parallel
+          cmake --install .deps/lanvid-build
+      - name: Build, Test & Package Windows UI Preview + Live SDK (.zip)
+        shell: pwsh
+        run: |
+          cmake --preset windows-x64 -DOBS_LANVID_BUILD_PLUGIN=OFF -DOBS_LANVID_ENABLE_SDK=ON "-DLANVID_SDK_DIR=$PWD/.deps/lanvid-sdk"
+          cmake --build --preset windows-x64 --parallel
+          $env:PATH = "$PWD\.deps\qt6\bin;$PWD\.deps\lanvid-sdk\bin;$env:PATH"
+          ctest --test-dir build-win64 -C RelWithDebInfo --output-on-failure
+          $stage = "dist\obs-lanvid-v$env:V-Windows-x64"
+          New-Item -ItemType Directory -Force -Path "$stage\platforms" | Out-Null
+          Copy-Item "build-win64\RelWithDebInfo\lanvid_obs_ui_preview.exe" "$stage\"
+          Copy-Item ".deps\qt6\bin\Qt6Core.dll", ".deps\qt6\bin\Qt6Gui.dll", ".deps\qt6\bin\Qt6Widgets.dll" "$stage\"
+          if (Test-Path ".deps\qt6\plugins\platforms\qwindows.dll") {
+            Copy-Item ".deps\qt6\plugins\platforms\qwindows.dll" "$stage\platforms\"
+          }
+          Copy-Item "README.md" "$stage\"
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\obs-lanvid-v$env:V-Windows-x64.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obs-lanvid-windows
+          path: dist/obs-lanvid-v${{ needs.version.outputs.v }}-Windows-x64.zip
+          if-no-files-found: error
+
+  publish-release:
+    needs: [version, release-macos, release-linux, release-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Checksums
+        run: (cd release-assets && sha256sum * > SHA256SUMS.txt && ls -lh)
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: obs-lanvid v${{ needs.version.outputs.v }} (OBS Studio Plugin for LanVid v${{ needs.version.outputs.v }})
+          body: |
+            Cross-platform OBS Studio plugin & live control center for **LanVid Video Protocol v${{ needs.version.outputs.v }}**.
+
+            ### Assets
+            - **macOS (Apple Silicon):** `obs-lanvid-v${{ needs.version.outputs.v }}-macOS-arm64.pkg` (installer) & `.zip` (`obs-lanvid.plugin` + `Install_obs-lanvid.command`)
+            - **Linux (x86_64):** `obs-lanvid-v${{ needs.version.outputs.v }}-Linux-x86_64.tar.gz` (`obs-lanvid.so` + `install.sh`)
+            - **Windows (x64):** `obs-lanvid-v${{ needs.version.outputs.v }}-Windows-x64.zip` (`lanvid_obs_ui_preview.exe` with live LanVid SDK v${{ needs.version.outputs.v }})
+          fail_on_unmatched_files: true
+          files: release-assets/*

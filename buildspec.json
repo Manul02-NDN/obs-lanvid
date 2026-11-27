@@ -1,11 +1,11 @@
 {
   "name": "obs-lanvid",
   "displayName": "LanVid for OBS Studio",
-  "version": "1.0.0",
+  "version": "3.1.0",
   "author": "LanVid Project",
   "website": "https://github.com/Manul02-NDN/lanvid",
   "email": "dev@lanvid.local",
-  "protocolVersion": "3.0.0",
+  "protocolVersion": "3.1.0",
   "platformConfig": {
     "macos": {
       "bundleId": "com.lanvid.obs-lanvid"

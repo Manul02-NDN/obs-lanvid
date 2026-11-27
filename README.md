@@ -1,4 +1,4 @@
-# obs-lanvid — Cross-Platform OBS Studio Plugin for LanVid Protocol (v3.0.0)
+# obs-lanvid — Cross-Platform OBS Studio Plugin for LanVid Protocol (v3.1.0)
 
 Cross-platform (**macOS, Windows, Linux**) OBS Studio plugin (OBS 30–32+, Qt 6) providing complete integration with the **LanVid Video Protocol (`LVSP v1` & `LVC DCT`, `H.264/H.265`, 2-channel stereo audio)**:
 
