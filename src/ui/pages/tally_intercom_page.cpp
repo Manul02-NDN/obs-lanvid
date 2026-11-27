@@ -1,0 +1,411 @@
+#include "ui/pages/tally_intercom_page.hpp"
+
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QScrollArea>
+#include <QStyle>
+#include <QVBoxLayout>
+
+#include "core/lanvid_i18n.hpp"
+#include "ui/theme/lanvid_theme.hpp"
+
+namespace obs_lanvid::ui {
+
+TallyIntercomPage::TallyIntercomPage(ILanVidBackend& backend, QWidget* parent)
+    : QWidget(parent), backend_(backend) {
+    auto* outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+
+    auto* scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto* content = new QWidget(scroll);
+    content->setObjectName("LanVidPageContent");
+    auto* root = new QVBoxLayout(content);
+    root->setContentsMargins(18, 16, 18, 18);
+    root->setSpacing(12);
+
+    auto* title = new QLabel(L("Tally (PVW / PGM ON AIR) та дуплексний інтерком (:5022)",
+                               "Tally (PVW / PGM ON AIR) & Full-Duplex Intercom (:5022)"), content);
+    title->setProperty("role", "pageTitle");
+    root->addWidget(title);
+
+    // Server & Reliability Strip
+    auto* srv_card = make_card(content, L("Сервер Tally / Інтерком та надійність Wi-Fi",
+                                          "Tally / Intercom Server & Wi-Fi Reliability"));
+    auto* srv_lay = qobject_cast<QVBoxLayout*>(srv_card->layout());
+    auto* r1 = new QHBoxLayout();
+    r1->setSpacing(10);
+    server_toggle_btn_ = new QPushButton(L("Зупинити сервер", "Stop Server"), srv_card);
+    server_toggle_btn_->setProperty("btn", "success");
+    port_spin_ = new QSpinBox(srv_card);
+    port_spin_->setRange(1024, 65535);
+    port_spin_->setPrefix("UDP :");
+    auto_obs_tally_chk_ = new QCheckBox(L("Авто-синхронізація Tally зі сценами OBS (PVW/PGM)",
+                                          "Auto-sync Tally with OBS scenes (PVW/PGM)"), srv_card);
+    high_bright_chk_ = new QCheckBox(L("Висока яскравість Tally", "High-Bright Tally"), srv_card);
+    r1->addWidget(server_toggle_btn_);
+    r1->addWidget(port_spin_);
+    r1->addWidget(auto_obs_tally_chk_);
+    r1->addWidget(high_bright_chk_);
+    r1->addStretch();
+    srv_lay->addLayout(r1);
+
+    auto* r2 = new QHBoxLayout();
+    r2->setSpacing(10);
+    wifi_red_chk_ = new QCheckBox(L("Wi-Fi 1+1 Redundancy (дублювання пакетів)",
+                                    "Wi-Fi 1+1 Redundancy (staggered duplicate packets)"), srv_card);
+    wifi_stagger_spin_ = new QSpinBox(srv_card);
+    wifi_stagger_spin_->setRange(250, 10000);
+    wifi_stagger_spin_->setSingleStep(250);
+    wifi_stagger_spin_->setSuffix(" µs");
+    codec_combo_ = new QComboBox(srv_card);
+    codec_combo_->addItem("Opus 48 kHz mono (~48 kbps, 10 ms)", 1);
+    codec_combo_->addItem("PCM16 48 kHz mono (fallback)", 0);
+    r2->addWidget(wifi_red_chk_);
+    r2->addWidget(new QLabel(L("Зсув:", "Stagger:"), srv_card));
+    r2->addWidget(wifi_stagger_spin_);
+    r2->addSpacing(12);
+    r2->addWidget(new QLabel(L("Голосовий кодек:", "Voice Codec:"), srv_card));
+    r2->addWidget(codec_combo_);
+    r2->addStretch();
+    srv_lay->addLayout(r2);
+    root->addWidget(srv_card);
+
+    // Director Intercom Console
+    auto* dir_card = make_card(
+        content,
+        L("Пульт режисера · Повнодуплексний інтерком (ізольований від ефірного звуку)",
+          "Director Console · Full-Duplex Intercom (isolated from program audio)"));
+    auto* dir_lay = qobject_cast<QVBoxLayout*>(dir_card->layout());
+
+    auto* dev_row = new QHBoxLayout();
+    mic_combo_ = new QComboBox(dir_card);
+    phones_combo_ = new QComboBox(dir_card);
+    dev_row->addWidget(new QLabel(L("Мікрофон режисера:", "Director Mic:"), dir_card));
+    dev_row->addWidget(mic_combo_, 1);
+    dev_row->addSpacing(12);
+    dev_row->addWidget(new QLabel(L("Навушники (IFB RX):", "Headphones (IFB RX):"), dir_card));
+    dev_row->addWidget(phones_combo_, 1);
+    dir_lay->addLayout(dev_row);
+
+    auto* talk_row = new QHBoxLayout();
+    talk_row->setSpacing(10);
+    ptt_btn_ = new QPushButton(L("PTT — ГОВОРИТИ (Утримувати)", "PTT — PUSH TO TALK"), dir_card);
+    ptt_btn_->setMinimumHeight(42);
+    ptt_btn_->setProperty("btn", "primary");
+
+    latch_btn_ = new QPushButton(L("LATCH (Фіксація)", "LATCH"), dir_card);
+    latch_btn_->setCheckable(true);
+    latch_btn_->setMinimumHeight(42);
+
+    all_call_btn_ = new QPushButton(L("ALL CALL (Усім камерам)", "ALL CALL (Partyline)"), dir_card);
+    all_call_btn_->setCheckable(true);
+    all_call_btn_->setMinimumHeight(42);
+    all_call_btn_->setProperty("btn", "amber");
+
+    mute_rx_btn_ = new QPushButton(L("MUTE RX", "MUTE RX"), dir_card);
+    mute_rx_btn_->setCheckable(true);
+    mute_rx_btn_->setMinimumHeight(42);
+
+    talk_row->addWidget(ptt_btn_, 2);
+    talk_row->addWidget(latch_btn_, 1);
+    talk_row->addWidget(all_call_btn_, 2);
+    talk_row->addWidget(mute_rx_btn_, 1);
+    dir_lay->addLayout(talk_row);
+
+    auto* gain_row = new QHBoxLayout();
+    gain_row->setSpacing(12);
+    rx_gain_slider_ = new QSlider(Qt::Horizontal, dir_card);
+    rx_gain_slider_->setRange(0, 200);
+    sidetone_slider_ = new QSlider(Qt::Horizontal, dir_card);
+    sidetone_slider_->setRange(0, 100);
+    duck_chk_ = new QCheckBox(L("Авто-приглушення ефіру у оператора (-12 dB)", "Program Ducking (-12 dB)"), dir_card);
+    duck_badge_ = make_badge("Duck: 0 dB", "stby", dir_card);
+    gain_row->addWidget(new QLabel(L("Гучність RX:", "RX Gain:"), dir_card));
+    gain_row->addWidget(rx_gain_slider_, 1);
+    gain_row->addWidget(new QLabel(L("Sidetone:", "Sidetone:"), dir_card));
+    gain_row->addWidget(sidetone_slider_, 1);
+    gain_row->addWidget(duck_chk_);
+    gain_row->addWidget(duck_badge_);
+    dir_lay->addLayout(gain_row);
+
+    auto* vu_row = new QHBoxLayout();
+    tx_vu_ = new VuMeterWidget(dir_card);
+    rx_vu_ = new VuMeterWidget(dir_card);
+    pkt_stats_lbl_ = new QLabel("TX: 0 · RX: 0 · Dup drops: 0", dir_card);
+    pkt_stats_lbl_->setProperty("role", "muted");
+    vu_row->addWidget(new QLabel("MIC TX:", dir_card));
+    vu_row->addWidget(tx_vu_, 1);
+    vu_row->addSpacing(10);
+    vu_row->addWidget(new QLabel("OP RX:", dir_card));
+    vu_row->addWidget(rx_vu_, 1);
+    vu_row->addSpacing(10);
+    vu_row->addWidget(pkt_stats_lbl_);
+    dir_lay->addLayout(vu_row);
+    root->addWidget(dir_card);
+
+    // Camera Tally & Intercom Routing Matrix
+    auto* mat_card = make_card(
+        content,
+        L("Матриця камер · Tally, Remote REC, Direct Call та телеметрія",
+          "Camera Matrix · Tally, Remote REC, Direct Call & Telemetry"));
+    auto* mat_lay = qobject_cast<QVBoxLayout*>(mat_card->layout());
+    cam_table_ = new QTableWidget(0, 8, mat_card);
+    cam_table_->setAlternatingRowColors(true);
+    cam_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    cam_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    cam_table_->verticalHeader()->setVisible(false);
+    cam_table_->setMinimumHeight(180);
+    cam_table_->setHorizontalHeaderLabels({
+        L("Камера / IP", "Camera / IP"),
+        L("Батарея / °C", "Bat / °C"),
+        "Tally (STBY/PVW/PGM)",
+        L("Запис (REC)", "Remote REC"),
+        L("Яскравий", "Hi-Bright"),
+        "TALK (IFB)",
+        "LISTEN",
+        L("Голос оператора", "Operator Voice")
+    });
+    cam_table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    for (int c = 1; c < 8; ++c) {
+        cam_table_->horizontalHeader()->setSectionResizeMode(c, QHeaderView::ResizeToContents);
+    }
+    mat_lay->addWidget(cam_table_);
+    root->addWidget(mat_card);
+    root->addStretch();
+
+    scroll->setWidget(content);
+    outer->addWidget(scroll);
+
+    // Connections
+    connect(server_toggle_btn_, &QPushButton::clicked, this, [this]() {
+        if (backend_.intercom_live_state().server_running) {
+            backend_.stop_tally_intercom();
+        } else {
+            saveServerConfig();
+            backend_.start_tally_intercom(backend_.settings().tally_intercom);
+        }
+        refresh();
+    });
+    connect(port_spin_, qOverload<int>(&QSpinBox::valueChanged), this, [this]() { saveServerConfig(); });
+    connect(auto_obs_tally_chk_, &QCheckBox::toggled, this, [this]() { saveServerConfig(); });
+    connect(high_bright_chk_, &QCheckBox::toggled, this, [this]() { saveServerConfig(); });
+    connect(wifi_red_chk_, &QCheckBox::toggled, this, [this]() { saveServerConfig(); });
+    connect(wifi_stagger_spin_, qOverload<int>(&QSpinBox::valueChanged), this, [this]() { saveServerConfig(); });
+    connect(codec_combo_, &QComboBox::currentIndexChanged, this, [this]() { saveServerConfig(); });
+    connect(mic_combo_, &QComboBox::currentIndexChanged, this, [this]() { saveServerConfig(); });
+    connect(phones_combo_, &QComboBox::currentIndexChanged, this, [this]() { saveServerConfig(); });
+    connect(duck_chk_, &QCheckBox::toggled, this, [this]() { saveServerConfig(); });
+
+    connect(ptt_btn_, &QPushButton::pressed, this, [this]() {
+        backend_.set_director_intercom_state(true, latch_btn_->isChecked(), all_call_btn_->isChecked(),
+                                             mute_rx_btn_->isChecked(),
+                                             float(rx_gain_slider_->value()) / 100.0f,
+                                             float(sidetone_slider_->value()) / 100.0f);
+    });
+    connect(ptt_btn_, &QPushButton::released, this, [this]() {
+        if (!latch_btn_->isChecked()) {
+            backend_.set_director_intercom_state(false, false, all_call_btn_->isChecked(),
+                                                 mute_rx_btn_->isChecked(),
+                                                 float(rx_gain_slider_->value()) / 100.0f,
+                                                 float(sidetone_slider_->value()) / 100.0f);
+        }
+    });
+    connect(latch_btn_, &QPushButton::toggled, this, [this](bool on) {
+        backend_.set_director_intercom_state(on, on, all_call_btn_->isChecked(),
+                                             mute_rx_btn_->isChecked(),
+                                             float(rx_gain_slider_->value()) / 100.0f,
+                                             float(sidetone_slider_->value()) / 100.0f);
+    });
+    connect(all_call_btn_, &QPushButton::toggled, this, [this]() { pushDirectorState(); });
+    connect(mute_rx_btn_, &QPushButton::toggled, this, [this]() { pushDirectorState(); });
+    connect(rx_gain_slider_, &QSlider::valueChanged, this, [this]() { pushDirectorState(); });
+    connect(sidetone_slider_, &QSlider::valueChanged, this, [this]() { pushDirectorState(); });
+
+    loadFromSettings();
+    refresh();
+}
+
+void TallyIntercomPage::loadFromSettings() {
+    loading_ = true;
+    const auto cfg = backend_.settings().tally_intercom;
+    port_spin_->setValue(cfg.bind_port);
+    auto_obs_tally_chk_->setChecked(cfg.auto_sync_obs_tally);
+    high_bright_chk_->setChecked(cfg.high_bright_default);
+    wifi_red_chk_->setChecked(cfg.wifi_redundancy);
+    wifi_stagger_spin_->setValue(int(cfg.wifi_stagger_us));
+    codec_combo_->setCurrentIndex(cfg.intercom_use_opus ? 0 : 1);
+    latch_btn_->setChecked(cfg.latch_mode);
+    all_call_btn_->setChecked(cfg.all_call);
+    mute_rx_btn_->setChecked(cfg.listen_muted);
+    rx_gain_slider_->setValue(int(cfg.rx_gain * 100.0f));
+    sidetone_slider_->setValue(int(cfg.sidetone_gain * 100.0f));
+    duck_chk_->setChecked(cfg.duck_program_enabled);
+
+    mic_combo_->clear();
+    phones_combo_->clear();
+    for (const auto& d : backend_.list_audio_devices()) {
+        if (d.is_input) mic_combo_->addItem(QString::fromStdString(d.name), QString::fromStdString(d.id));
+        else phones_combo_->addItem(QString::fromStdString(d.name), QString::fromStdString(d.id));
+    }
+    const int mi = mic_combo_->findData(QString::fromStdString(cfg.mic_device_id));
+    if (mi >= 0) mic_combo_->setCurrentIndex(mi);
+    const int pi = phones_combo_->findData(QString::fromStdString(cfg.headphones_device_id));
+    if (pi >= 0) phones_combo_->setCurrentIndex(pi);
+
+    loading_ = false;
+}
+
+void TallyIntercomPage::saveServerConfig() {
+    if (loading_) return;
+    auto cfg = backend_.settings().tally_intercom;
+    cfg.bind_port = uint16_t(port_spin_->value());
+    cfg.auto_sync_obs_tally = auto_obs_tally_chk_->isChecked();
+    cfg.high_bright_default = high_bright_chk_->isChecked();
+    cfg.wifi_redundancy = wifi_red_chk_->isChecked();
+    cfg.wifi_stagger_us = uint32_t(wifi_stagger_spin_->value());
+    cfg.intercom_use_opus = codec_combo_->currentData().toInt() != 0;
+    cfg.mic_device_id = mic_combo_->currentData().toString().toStdString();
+    cfg.headphones_device_id = phones_combo_->currentData().toString().toStdString();
+    cfg.duck_program_enabled = duck_chk_->isChecked();
+    backend_.set_tally_intercom_config(cfg);
+}
+
+void TallyIntercomPage::pushDirectorState() {
+    if (loading_) return;
+    backend_.set_director_intercom_state(
+        latch_btn_->isChecked() || ptt_btn_->isDown(),
+        latch_btn_->isChecked(),
+        all_call_btn_->isChecked(),
+        mute_rx_btn_->isChecked(),
+        float(rx_gain_slider_->value()) / 100.0f,
+        float(sidetone_slider_->value()) / 100.0f);
+}
+
+void TallyIntercomPage::rebuildCameraTable(const std::vector<TallyCameraState>& cams) {
+    cam_table_->setRowCount(int(cams.size()));
+    last_cam_count_ = cams.size();
+    for (int r = 0; r < int(cams.size()); ++r) {
+        const auto& c = cams[size_t(r)];
+        const uint32_t cid = c.camera_id;
+        cam_table_->setRowHeight(r, 38);
+
+        cam_table_->setItem(r, 0, new QTableWidgetItem(
+            QString("%1 (%2)").arg(QString::fromStdString(c.label)).arg(QString::fromStdString(c.address))));
+        cam_table_->setItem(r, 1, new QTableWidgetItem(QString("%1% · %2°C").arg(c.battery_pct).arg(c.temp_c)));
+
+        auto* tally_cb = new QComboBox(cam_table_);
+        tally_cb->addItem("STBY", 0);
+        tally_cb->addItem("PVW", 1);
+        tally_cb->addItem("PGM ON AIR", 2);
+        tally_cb->setCurrentIndex(int(c.tally_state));
+        connect(tally_cb, &QComboBox::currentIndexChanged, this, [this, cid](int idx) {
+            for (const auto& cur : backend_.tally_cameras()) {
+                if (cur.camera_id == cid) {
+                    backend_.set_camera_tally(cid, TallyState(idx), cur.label, cur.rec_trigger, cur.high_bright, true);
+                    break;
+                }
+            }
+        });
+        cam_table_->setCellWidget(r, 2, tally_cb);
+
+        auto* rec_btn = new QPushButton("REC", cam_table_);
+        rec_btn->setCheckable(true);
+        rec_btn->setChecked(c.rec_trigger);
+        connect(rec_btn, &QPushButton::toggled, this, [this, cid](bool on) {
+            for (const auto& cur : backend_.tally_cameras()) {
+                if (cur.camera_id == cid) {
+                    backend_.set_camera_tally(cid, cur.tally_state, cur.label, on, cur.high_bright, cur.manual_override);
+                    break;
+                }
+            }
+        });
+        cam_table_->setCellWidget(r, 3, rec_btn);
+
+        auto* hb_chk = new QCheckBox(cam_table_);
+        hb_chk->setChecked(c.high_bright);
+        connect(hb_chk, &QCheckBox::toggled, this, [this, cid](bool on) {
+            for (const auto& cur : backend_.tally_cameras()) {
+                if (cur.camera_id == cid) {
+                    backend_.set_camera_tally(cid, cur.tally_state, cur.label, cur.rec_trigger, on, cur.manual_override);
+                    break;
+                }
+            }
+        });
+        cam_table_->setCellWidget(r, 4, hb_chk);
+
+        auto* talk_btn = new QPushButton("TALK", cam_table_);
+        talk_btn->setCheckable(true);
+        talk_btn->setChecked(c.talk_to_cam);
+        connect(talk_btn, &QPushButton::toggled, this, [this, cid](bool on) {
+            for (const auto& cur : backend_.tally_cameras()) {
+                if (cur.camera_id == cid) {
+                    backend_.set_camera_intercom(cid, on, cur.listen_from_cam, all_call_btn_->isChecked());
+                    break;
+                }
+            }
+        });
+        cam_table_->setCellWidget(r, 5, talk_btn);
+
+        auto* listen_btn = new QPushButton("LISTEN", cam_table_);
+        listen_btn->setCheckable(true);
+        listen_btn->setChecked(c.listen_from_cam);
+        connect(listen_btn, &QPushButton::toggled, this, [this, cid](bool on) {
+            for (const auto& cur : backend_.tally_cameras()) {
+                if (cur.camera_id == cid) {
+                    backend_.set_camera_intercom(cid, cur.talk_to_cam, on, all_call_btn_->isChecked());
+                    break;
+                }
+            }
+        });
+        cam_table_->setCellWidget(r, 6, listen_btn);
+
+        auto* vu = new VuMeterWidget(cam_table_);
+        vu->setLevelDbfs(c.voice_peak_dbfs);
+        cam_table_->setCellWidget(r, 7, vu);
+    }
+}
+
+void TallyIntercomPage::refresh() {
+    const auto live = backend_.intercom_live_state();
+    server_toggle_btn_->setText(live.server_running ? L("Зупинити сервер", "Stop Server")
+                                                    : L("Запустити сервер", "Start Server"));
+    server_toggle_btn_->setProperty("btn", live.server_running ? "danger" : "success");
+    server_toggle_btn_->style()->unpolish(server_toggle_btn_);
+    server_toggle_btn_->style()->polish(server_toggle_btn_);
+
+    tx_vu_->setLevelDbfs(live.tx_peak_dbfs);
+    rx_vu_->setLevelDbfs(live.rx_peak_dbfs);
+    const bool ducking = live.ducking_gain < 0.9f;
+    duck_badge_->setText(ducking ? "DUCKING -12 dB" : "Duck: 0 dB");
+    set_badge_role(duck_badge_, ducking ? "warn" : "stby");
+    pkt_stats_lbl_->setText(QString("TX: %1 · RX: %2 · Dup drops: %3")
+                                .arg(live.tx_packets)
+                                .arg(live.rx_packets)
+                                .arg(live.duplicates_dropped));
+
+    const auto cams = backend_.tally_cameras();
+    if (cams.size() != last_cam_count_) {
+        rebuildCameraTable(cams);
+    } else {
+        for (int r = 0; r < int(cams.size()); ++r) {
+            const auto& c = cams[size_t(r)];
+            if (auto* item = cam_table_->item(r, 1)) {
+                item->setText(QString("%1% · %2°C").arg(c.battery_pct).arg(c.temp_c));
+            }
+            if (auto* cb = qobject_cast<QComboBox*>(cam_table_->cellWidget(r, 2))) {
+                if (cb->currentIndex() != int(c.tally_state)) {
+                    QSignalBlocker blk(cb);
+                    cb->setCurrentIndex(int(c.tally_state));
+                }
+            }
+            if (auto* vu = qobject_cast<VuMeterWidget*>(cam_table_->cellWidget(r, 7))) {
+                vu->setLevelDbfs(c.voice_peak_dbfs);
+            }
+        }
+    }
+}
+
+}  // namespace obs_lanvid::ui

@@ -1,0 +1,220 @@
+#include "ui/dock/live_dock_widget.hpp"
+
+#include <QHBoxLayout>
+#include <QStyle>
+
+#include "core/lanvid_i18n.hpp"
+#include "ui/theme/lanvid_theme.hpp"
+
+namespace obs_lanvid::ui {
+
+LiveDockWidget::LiveDockWidget(ILanVidBackend& backend, QWidget* parent)
+    : QWidget(parent), backend_(backend) {
+    setObjectName("LanVidRoot");
+    setMinimumWidth(260);
+
+    auto* root = new QVBoxLayout(this);
+    root->setContentsMargins(8, 8, 8, 8);
+    root->setSpacing(8);
+
+    // Quick Broadcast Actions
+    auto* act_card = make_card(this);
+    auto* act_lay = qobject_cast<QVBoxLayout*>(act_card->layout());
+    act_lay->setContentsMargins(10, 8, 10, 8);
+    act_lay->setSpacing(6);
+
+    auto* r1 = new QHBoxLayout();
+    tx_btn_ = new QPushButton("TX PGM", act_card);
+    tx_btn_->setProperty("btn", "success");
+    iso_btn_ = new QPushButton("● ISO REC", act_card);
+    iso_btn_->setProperty("btn", "danger");
+    r1->addWidget(tx_btn_, 1);
+    r1->addWidget(iso_btn_, 1);
+    act_lay->addLayout(r1);
+
+    auto* r2 = new QHBoxLayout();
+    tc_lbl_ = new QLabel("00:00:00:00", act_card);
+    tc_lbl_->setProperty("role", "muted");
+    auto* qr_btn = new QPushButton("QR", act_card);
+    auto* cc_btn = new QPushButton(L("Налаштування...", "Control Center..."), act_card);
+    cc_btn->setProperty("btn", "primary");
+    r2->addWidget(tc_lbl_);
+    r2->addStretch();
+    r2->addWidget(qr_btn);
+    r2->addWidget(cc_btn);
+    act_lay->addLayout(r2);
+    root->addWidget(act_card);
+
+    // Active Cameras & Tally Strip
+    auto* cam_card = make_card(this, L("Камери / Tally", "Cameras / Tally"));
+    auto* cam_lay = qobject_cast<QVBoxLayout*>(cam_card->layout());
+    cam_lay->setContentsMargins(10, 8, 10, 8);
+    cam_strip_layout_ = new QVBoxLayout();
+    cam_strip_layout_->setSpacing(4);
+    cam_lay->addLayout(cam_strip_layout_);
+    root->addWidget(cam_card);
+
+    // Intercom Quick Bar
+    auto* ic_card = make_card(this, L("Інтерком режисера", "Director Intercom"));
+    auto* ic_lay = qobject_cast<QVBoxLayout*>(ic_card->layout());
+    ic_lay->setContentsMargins(10, 8, 10, 8);
+    ic_lay->setSpacing(6);
+
+    auto* ic_btns = new QHBoxLayout();
+    all_call_btn_ = new QPushButton("ALL CALL", ic_card);
+    all_call_btn_->setCheckable(true);
+    all_call_btn_->setProperty("btn", "amber");
+    ptt_btn_ = new QPushButton("PTT", ic_card);
+    ptt_btn_->setProperty("btn", "primary");
+    mute_btn_ = new QPushButton("MUTE", ic_card);
+    mute_btn_->setCheckable(true);
+    ic_btns->addWidget(all_call_btn_, 2);
+    ic_btns->addWidget(ptt_btn_, 2);
+    ic_btns->addWidget(mute_btn_, 1);
+    ic_lay->addLayout(ic_btns);
+
+    auto* vu_row = new QHBoxLayout();
+    tx_vu_ = new VuMeterWidget(ic_card);
+    rx_vu_ = new VuMeterWidget(ic_card);
+    vu_row->addWidget(new QLabel("TX", ic_card));
+    vu_row->addWidget(tx_vu_, 1);
+    vu_row->addWidget(new QLabel("RX", ic_card));
+    vu_row->addWidget(rx_vu_, 1);
+    ic_lay->addLayout(vu_row);
+
+    vol_slider_ = new QSlider(Qt::Horizontal, ic_card);
+    vol_slider_->setRange(0, 200);
+    vol_slider_->setValue(100);
+    ic_lay->addWidget(vol_slider_);
+    root->addWidget(ic_card);
+
+    health_lbl_ = new QLabel("LanVid · P50: 0.0 ms", this);
+    health_lbl_->setProperty("role", "muted");
+    root->addWidget(health_lbl_);
+    root->addStretch();
+
+    // Signals
+    connect(tx_btn_, &QPushButton::clicked, this, [this]() {
+        if (backend_.is_sender_running(false)) backend_.stop_sender(false);
+        else backend_.start_sender(false, backend_.settings().main_output);
+        refresh();
+    });
+    connect(iso_btn_, &QPushButton::clicked, this, [this]() {
+        if (backend_.iso_videobus_state().recording_any) backend_.stop_iso_all();
+        else backend_.start_iso_all(backend_.settings().iso);
+        refresh();
+    });
+    connect(qr_btn, &QPushButton::clicked, this, [this]() { emit openQrRequested(); });
+    connect(cc_btn, &QPushButton::clicked, this, [this]() { emit openControlCenterRequested(); });
+
+    auto push_ic = [this](bool talk) {
+        const auto cur = backend_.settings().tally_intercom;
+        backend_.set_director_intercom_state(talk, cur.latch_mode, all_call_btn_->isChecked(),
+                                             mute_btn_->isChecked(),
+                                             float(vol_slider_->value()) / 100.0f, cur.sidetone_gain);
+    };
+    connect(ptt_btn_, &QPushButton::pressed, this, [push_ic]() { push_ic(true); });
+    connect(ptt_btn_, &QPushButton::released, this, [push_ic]() { push_ic(false); });
+    connect(all_call_btn_, &QPushButton::toggled, this, [this, push_ic]() { push_ic(ptt_btn_->isDown()); });
+    connect(mute_btn_, &QPushButton::toggled, this, [this, push_ic]() { push_ic(ptt_btn_->isDown()); });
+    connect(vol_slider_, &QSlider::valueChanged, this, [this, push_ic]() { push_ic(ptt_btn_->isDown()); });
+
+    applyTheme(true);
+
+    timer_ = new QTimer(this);
+    timer_->setInterval(300);
+    connect(timer_, &QTimer::timeout, this, [this]() {
+        backend_.tick();
+        refresh();
+    });
+    timer_->start();
+    refresh();
+}
+
+void LiveDockWidget::applyTheme(bool dark) {
+    setStyleSheet(build_studio_stylesheet(dark));
+}
+
+void LiveDockWidget::refresh() {
+    const bool tx_on = backend_.is_sender_running(false);
+    tx_btn_->setText(tx_on ? L("TX PGM: LIVE", "TX PGM: LIVE") : L("TX PGM: OFF", "TX PGM: OFF"));
+    tx_btn_->setProperty("btn", tx_on ? "primary" : "success");
+    tx_btn_->style()->unpolish(tx_btn_);
+    tx_btn_->style()->polish(tx_btn_);
+
+    const auto iso = backend_.iso_videobus_state();
+    iso_btn_->setText(iso.recording_any ? "■ STOP ISO" : "● ISO REC");
+    tc_lbl_->setText(QString::fromStdString(iso.session_timecode));
+
+    const auto ic = backend_.intercom_live_state();
+    tx_vu_->setLevelDbfs(ic.tx_peak_dbfs);
+    rx_vu_->setLevelDbfs(ic.rx_peak_dbfs);
+
+    const auto cams = backend_.tally_cameras();
+    if (cams.size() != last_cam_count_) {
+        while (auto* item = cam_strip_layout_->takeAt(0)) {
+            if (item->widget()) delete item->widget();
+            delete item;
+        }
+        last_cam_count_ = cams.size();
+        for (const auto& c : cams) {
+            auto* row_w = new QWidget(this);
+            auto* row = new QHBoxLayout(row_w);
+            row->setContentsMargins(0, 0, 0, 0);
+            row->setSpacing(6);
+
+            const QString role = c.tally_state == TallyState::Program ? "pgm"
+                                 : (c.tally_state == TallyState::Preview ? "pvw" : "stby");
+            const QString ttxt = c.tally_state == TallyState::Program ? "PGM"
+                                 : (c.tally_state == TallyState::Preview ? "PVW" : "STBY");
+            auto* badge = make_badge(ttxt, role, row_w);
+            badge->setObjectName(QString("badge_%1").arg(c.camera_id));
+            auto* lbl = new QLabel(QString::fromStdString(c.label), row_w);
+            auto* bat = new QLabel(QString("%1%").arg(c.battery_pct), row_w);
+            bat->setProperty("role", "muted");
+            auto* tbtn = new QPushButton("Talk", row_w);
+            tbtn->setCheckable(true);
+            tbtn->setChecked(c.talk_to_cam);
+            tbtn->setProperty("compact", true);
+            tbtn->setFixedWidth(48);
+            const uint32_t cid = c.camera_id;
+            connect(tbtn, &QPushButton::toggled, this, [this, cid](bool on) {
+                for (const auto& cur : backend_.tally_cameras()) {
+                    if (cur.camera_id == cid) {
+                        backend_.set_camera_intercom(cid, on, cur.listen_from_cam, all_call_btn_->isChecked());
+                        break;
+                    }
+                }
+            });
+
+            row->addWidget(badge);
+            row->addWidget(lbl, 1);
+            row->addWidget(bat);
+            row->addWidget(tbtn);
+            cam_strip_layout_->addWidget(row_w);
+        }
+    } else {
+        for (const auto& c : cams) {
+            if (auto* badge = findChild<QLabel*>(QString("badge_%1").arg(c.camera_id))) {
+                const QString role = c.tally_state == TallyState::Program ? "pgm"
+                                     : (c.tally_state == TallyState::Preview ? "pvw" : "stby");
+                badge->setText(c.tally_state == TallyState::Program ? "PGM"
+                               : (c.tally_state == TallyState::Preview ? "PVW" : "STBY"));
+                set_badge_role(badge, role);
+            }
+        }
+    }
+
+    double sum_mbps = 0.0, best_lat = 0.0;
+    for (const auto& t : backend_.all_stream_telemetry()) {
+        if (t.state == StreamState::Connected) {
+            sum_mbps += t.bitrate_mbps;
+            if (best_lat == 0.0 || t.latency_p50_ms < best_lat) best_lat = t.latency_p50_ms;
+        }
+    }
+    health_lbl_->setText(QString("LanVid · P50: %1 ms · Σ %2 Mbps")
+                             .arg(best_lat, 0, 'f', 1)
+                             .arg(sum_mbps, 0, 'f', 1));
+}
+
+}  // namespace obs_lanvid::ui

@@ -1,0 +1,59 @@
+name: Build obs-lanvid (macOS / Windows / Linux)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OBS & Qt6 development packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config qt6-base-dev libobs-dev
+      - name: Configure & Build
+        run: |
+          cmake --preset linux-x86_64 -DOBS_LANVID_ENABLE_SDK=OFF
+          cmake --build --preset linux-x86_64 --parallel
+      - name: Package
+        run: |
+          cmake --install build-linux --prefix dist/obs-lanvid-linux
+          tar -czf obs-lanvid-linux-x86_64.tar.gz -C dist obs-lanvid-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obs-lanvid-linux-x86_64
+          path: obs-lanvid-linux-x86_64.tar.gz
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja & fetch obs-deps Qt6 + OBS headers
+        run: |
+          brew install ninja
+          mkdir -p .deps/qt6 .deps/obs-studio-src
+          curl -fsSL https://github.com/obsproject/obs-deps/releases/download/2025-07-11/macos-deps-qt6-2025-07-11-universal.tar.xz | tar -xJ -C .deps/qt6
+          curl -fsSL https://github.com/obsproject/obs-studio/archive/refs/tags/31.1.1.tar.gz | tar -xz --strip-components=1 -C .deps/obs-studio-src obs-studio-31.1.1/libobs obs-studio-31.1.1/frontend/api
+      - name: Build Standalone UI Preview
+        run: |
+          cmake -S . -B build-macos -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DOBS_LANVID_BUILD_PLUGIN=OFF
+          cmake --build build-macos --parallel
+
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch obs-deps Qt6
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path .deps/qt6 | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/obsproject/obs-deps/releases/download/2025-07-11/windows-deps-qt6-2025-07-11-x64.zip" -OutFile .deps/qt6.zip
+          Expand-Archive -Path .deps/qt6.zip -DestinationPath .deps/qt6 -Force
+      - name: Configure & Build UI Library + Preview
+        run: |
+          cmake --preset windows-x64 -DOBS_LANVID_BUILD_PLUGIN=OFF
+          cmake --build --preset windows-x64 --parallel

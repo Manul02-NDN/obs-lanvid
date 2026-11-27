@@ -1,0 +1,47 @@
+#pragma once
+// Compact OBS Dockable Live Panel (Tally LEDs, Intercom PTT/All-Call, Quick TX/ISO/QR actions).
+
+#include <QLabel>
+#include <QPushButton>
+#include <QSlider>
+#include <QTimer>
+#include <QVBoxLayout>
+#include <QWidget>
+
+#include "core/lanvid_backend.hpp"
+#include "ui/theme/vu_meter_widget.hpp"
+
+namespace obs_lanvid::ui {
+
+class LiveDockWidget : public QWidget {
+    Q_OBJECT
+public:
+    explicit LiveDockWidget(ILanVidBackend& backend, QWidget* parent = nullptr);
+    void applyTheme(bool dark);
+    void refresh();
+
+signals:
+    void openControlCenterRequested();
+    void openQrRequested();
+
+private:
+    ILanVidBackend& backend_;
+    QTimer* timer_ = nullptr;
+
+    QVBoxLayout* cam_strip_layout_ = nullptr;
+    size_t last_cam_count_ = 0;
+
+    QPushButton* all_call_btn_ = nullptr;
+    QPushButton* ptt_btn_ = nullptr;
+    QPushButton* mute_btn_ = nullptr;
+    QSlider* vol_slider_ = nullptr;
+    VuMeterWidget* tx_vu_ = nullptr;
+    VuMeterWidget* rx_vu_ = nullptr;
+
+    QPushButton* tx_btn_ = nullptr;
+    QPushButton* iso_btn_ = nullptr;
+    QLabel* tc_lbl_ = nullptr;
+    QLabel* health_lbl_ = nullptr;
+};
+
+}  // namespace obs_lanvid::ui

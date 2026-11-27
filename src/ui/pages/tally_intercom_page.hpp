@@ -1,0 +1,59 @@
+#pragma once
+// Page 5: Tally (Standby / Preview / Program ON AIR + Remote REC) & Full-Duplex Intercom (:5022).
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QLabel>
+#include <QPushButton>
+#include <QSlider>
+#include <QSpinBox>
+#include <QTableWidget>
+#include <QWidget>
+
+#include "core/lanvid_backend.hpp"
+#include "ui/theme/vu_meter_widget.hpp"
+
+namespace obs_lanvid::ui {
+
+class TallyIntercomPage : public QWidget {
+    Q_OBJECT
+public:
+    explicit TallyIntercomPage(ILanVidBackend& backend, QWidget* parent = nullptr);
+    void loadFromSettings();
+    void refresh();
+
+private:
+    void saveServerConfig();
+    void pushDirectorState();
+    void rebuildCameraTable(const std::vector<TallyCameraState>& cams);
+
+    ILanVidBackend& backend_;
+    bool loading_ = false;
+    size_t last_cam_count_ = 0;
+
+    QPushButton* server_toggle_btn_ = nullptr;
+    QSpinBox* port_spin_ = nullptr;
+    QCheckBox* auto_obs_tally_chk_ = nullptr;
+    QCheckBox* high_bright_chk_ = nullptr;
+    QCheckBox* wifi_red_chk_ = nullptr;
+    QSpinBox* wifi_stagger_spin_ = nullptr;
+    QComboBox* codec_combo_ = nullptr;
+
+    QComboBox* mic_combo_ = nullptr;
+    QComboBox* phones_combo_ = nullptr;
+    QPushButton* ptt_btn_ = nullptr;
+    QPushButton* latch_btn_ = nullptr;
+    QPushButton* all_call_btn_ = nullptr;
+    QPushButton* mute_rx_btn_ = nullptr;
+    QSlider* rx_gain_slider_ = nullptr;
+    QSlider* sidetone_slider_ = nullptr;
+    QCheckBox* duck_chk_ = nullptr;
+    QLabel* duck_badge_ = nullptr;
+    VuMeterWidget* tx_vu_ = nullptr;
+    VuMeterWidget* rx_vu_ = nullptr;
+    QLabel* pkt_stats_lbl_ = nullptr;
+
+    QTableWidget* cam_table_ = nullptr;
+};
+
+}  // namespace obs_lanvid::ui
