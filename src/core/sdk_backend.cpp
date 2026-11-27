@@ -161,7 +161,9 @@ void SdkLanVidBackend::start_poll_thread() {
     stop_poll_thread();
     poll_stop_.store(false, std::memory_order_release);
     poll_thread_ = std::thread([this]() {
+        int retry_ticks = 0;
         while (!poll_stop_.load(std::memory_order_acquire)) {
+            bool need_retry = false;
             {
                 std::lock_guard<std::mutex> tlk(tally_mu_);
                 if (tally_) {
@@ -169,9 +171,25 @@ void SdkLanVidBackend::start_poll_thread() {
                     if (mc_ && mc_running_) {
                         lv_multicam_sync_tally_telemetry(mc_, tally_);
                     }
+                    retry_ticks = 0;
+                } else if (++retry_ticks >= 200) {  // ~2 s auto-retry if :5022 was temporarily busy
+                    retry_ticks = 0;
+                    need_retry = true;
                 }
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (need_retry) {
+                TallyIntercomConfig retry_cfg;
+                bool want_enabled = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    want_enabled = settings_.tally_intercom.enabled;
+                    retry_cfg = settings_.tally_intercom;
+                }
+                if (want_enabled) {
+                    start_tally_intercom(retry_cfg);
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     });
 }
@@ -908,8 +926,30 @@ bool SdkLanVidBackend::start_tally_intercom(const TallyIntercomConfig& cfg) {
         tally_ = lv_tally_intercom_create_studio(cfg.bind_port ? cfg.bind_port : 5022);
         if (tally_) {
             lv_tally_intercom_set_wifi_redundancy(tally_, cfg.wifi_redundancy ? 1 : 0, cfg.wifi_stagger_us);
-            lv_intercom_set_state(tally_, cfg.talk_active ? 1 : 0, cfg.listen_muted ? 1 : 0,
+            lv_intercom_set_state(tally_, (cfg.talk_active || cfg.all_call) ? 1 : 0, cfg.listen_muted ? 1 : 0,
                                   cfg.rx_gain, cfg.sidetone_gain);
+            lv_tally_intercom_set_camera_intercom(tally_, 0, 0, 1, cfg.all_call ? 1 : 0);
+            lv_tally_intercom_set_video_config_sync_callback(
+                tally_,
+                [](const LV_VideoConfigSync* vc, void* ud) {
+                    if (!vc || !ud || (vc->flags & 0x01) != 0) return;  // ignore IDR-only requests
+                    auto* self = static_cast<SdkLanVidBackend*>(ud);
+                    std::lock_guard<std::mutex> lk(self->mu_);
+                    auto& dst = self->cam_configs_[vc->camera_id];
+                    dst.camera_id = vc->camera_id;
+                    dst.config_revision = vc->config_revision;
+                    dst.origin_id = vc->origin_id;
+                    if (vc->assigned_cam_number > 0) dst.assigned_cam_number = vc->assigned_cam_number;
+                    if (vc->assigned_cam_tag[0] != '\0') dst.assigned_cam_tag = vc->assigned_cam_tag;
+                    if (vc->target_fps >= 15) dst.target_fps = vc->target_fps;
+                    if (vc->bitrate_kbps >= 1000) dst.bitrate_kbps = vc->bitrate_kbps;
+                    dst.resolution_preset = QualityPreset(std::clamp<int>(vc->resolution_preset, 0, 3));
+                    dst.codec = CodecType(std::clamp<int>(vc->codec, 0, 2));
+                    dst.camera_lens = CameraLens(std::clamp<int>(vc->camera_lens, 0, 3));
+                    if (vc->video_delay_ms >= 5) dst.video_delay_ms = vc->video_delay_ms;
+                    dst.fixed_delay_mode = (vc->fixed_delay_mode != 0);
+                },
+                this);
         }
     }
 
@@ -928,12 +968,17 @@ bool SdkLanVidBackend::start_tally_intercom(const TallyIntercomConfig& cfg) {
     }
 
     std::lock_guard<std::mutex> lk(mu_);
+    const bool changed_state = !settings_.tally_intercom.enabled || (settings_.tally_intercom.bind_port != cfg.bind_port);
     settings_.tally_intercom = cfg;
-    settings_.tally_intercom.enabled = ok;
-    save_settings_to_file(config_path_, settings_);
+    // Preserve desired enabled=true on transient bind conflict so OBS never permanently disables Tally on disk!
+    settings_.tally_intercom.enabled = true;
+    if (ok || changed_state) {
+        save_settings_to_file(config_path_, settings_);
+    }
     append_log_locked(ok ? ("Tally & Intercom Studio Server listening on UDP :" +
                             std::to_string(lv_tally_intercom_port(tally_)))
-                         : ("Tally & Intercom failed to bind UDP :" + std::to_string(cfg.bind_port)));
+                         : ("Tally & Intercom failed to bind UDP :" + std::to_string(cfg.bind_port) +
+                            " (will retry automatically)"));
     return ok;
 }
 
@@ -1050,28 +1095,42 @@ void SdkLanVidBackend::set_director_intercom_state(bool talk_active, bool latch_
     }
     std::lock_guard<std::mutex> tlk(tally_mu_);
     if (tally_) {
+        bool any_direct_talk = false;
+        LV_StudioCameraInfo raw[16]{};
+        const int n = lv_tally_intercom_list_cameras(tally_, raw, 16);
+        for (int i = 0; i < std::min(n, 16); ++i) {
+            if (raw[i].talk_to_cam != 0) {
+                any_direct_talk = true;
+                break;
+            }
+        }
+        // If Director presses PTT without pre-selecting a specific camera TALK target, address all cameras cleanly.
+        const bool effective_all_call = all_call || (talk_active && !any_direct_talk);
         lv_intercom_set_state(tally_, (talk_active || all_call) ? 1 : 0, listen_muted ? 1 : 0,
                               std::clamp(rx_gain, 0.0f, 2.0f), std::clamp(sidetone_gain, 0.0f, 1.0f));
-        lv_tally_intercom_set_camera_intercom(tally_, 0, 0, 1, all_call ? 1 : 0);
+        lv_tally_intercom_set_camera_intercom(tally_, 0, 0, 1, effective_all_call ? 1 : 0);
     }
 }
 
 void SdkLanVidBackend::set_tally_intercom_config(const TallyIntercomConfig& cfg) {
-    bool restart_audio = false;
+    bool need_restart = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        restart_audio = (cfg.mic_device_id != settings_.tally_intercom.mic_device_id ||
-                         cfg.headphones_device_id != settings_.tally_intercom.headphones_device_id);
+        need_restart = (cfg.bind_port != settings_.tally_intercom.bind_port ||
+                        cfg.mic_device_id != settings_.tally_intercom.mic_device_id ||
+                        cfg.headphones_device_id != settings_.tally_intercom.headphones_device_id);
         settings_.tally_intercom = cfg;
         save_settings_to_file(config_path_, settings_);
     }
+    bool server_running = false;
     {
         std::lock_guard<std::mutex> tlk(tally_mu_);
         if (tally_) {
+            server_running = true;
             lv_tally_intercom_set_wifi_redundancy(tally_, cfg.wifi_redundancy ? 1 : 0, cfg.wifi_stagger_us);
         }
     }
-    if (restart_audio && cfg.enabled) {
+    if ((need_restart || !server_running) && cfg.enabled) {
         start_tally_intercom(cfg);
     }
 }
