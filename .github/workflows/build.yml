@@ -27,6 +27,7 @@ jobs:
             -DLANVID_SDK_CORE_ONLY=ON \
             -DLANVID_BUILD_SHARED=ON \
             -DLANVID_BUILD_TESTS=OFF \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DCMAKE_INSTALL_PREFIX="$PWD/.deps/lanvid-sdk"
           cmake --build .deps/lanvid-build --parallel
           cmake --install .deps/lanvid-build
@@ -68,6 +69,7 @@ jobs:
             -DLANVID_SDK_CORE_ONLY=ON \
             -DLANVID_BUILD_SHARED=ON \
             -DLANVID_BUILD_TESTS=OFF \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DCMAKE_INSTALL_PREFIX="$PWD/.deps/lanvid-sdk"
           cmake --build .deps/lanvid-build --parallel
           cmake --install .deps/lanvid-build
