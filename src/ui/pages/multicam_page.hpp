@@ -58,6 +58,7 @@ private:
     int selected_slot_ = 0;
 
     QPushButton* hub_toggle_btn_ = nullptr;
+    QLabel* hub_port_badge_ = nullptr;
     QComboBox* port_mode_combo_ = nullptr;
     QSpinBox* base_port_spin_ = nullptr;
     QSpinBox* max_slots_spin_ = nullptr;
@@ -75,6 +76,7 @@ private:
     QLabel* insp_header_ = nullptr;
     QLineEdit* insp_label_ = nullptr;
     QLineEdit* insp_pin_ip_ = nullptr;
+    QLineEdit* insp_relay_edit_ = nullptr;
     QComboBox* insp_playout_mode_ = nullptr;
     QSlider* insp_delay_slider_ = nullptr;
     QLabel* insp_delay_val_ = nullptr;

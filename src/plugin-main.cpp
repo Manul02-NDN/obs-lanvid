@@ -135,7 +135,8 @@ void on_obs_save_load(obs_data_t* save_data, bool saving, void* /*private_data*/
 }  // namespace
 
 MODULE_EXPORT const char* obs_module_description(void) {
-    return "LanVid Video Protocol v3.0.0 — Ultra-low-latency LAN Video & Stereo Audio Source, Output, Multi-Cam, Tally/Intercom & ISO Studio Control";
+    return "LanVid Video Protocol v" OBS_LANVID_VERSION
+           " — Ultra-low-latency LAN Video & Stereo Audio Source, Output, Multi-Cam, Tally/Intercom & ISO Studio Control";
 }
 
 MODULE_EXPORT bool obs_module_load(void) {
@@ -205,8 +206,24 @@ MODULE_EXPORT bool obs_module_load(void) {
             }
         });
 
-    blog(LOG_INFO, "[obs-lanvid] Loaded v%s (backend=%s)",
-         OBS_LANVID_VERSION, backend.is_live_sdk() ? "LanVidSDK v3.0.0 LIVE" : "UI Preview Mock");
+    const auto diag = backend.runtime_diagnostics();
+    blog(LOG_INFO, "[obs-lanvid] Loaded v%s (backend=%s, SDK v%s, hub=%s :%u, tally=%s :%u)",
+         OBS_LANVID_VERSION,
+         backend.is_live_sdk() ? "LanVidSDK LIVE" : "UI Preview Mock",
+         diag.sdk_version.c_str(),
+         backend.is_multicam_running() ? "ON" : "FAILED",
+         backend.settings().multicam.base_port,
+         backend.intercom_live_state().server_running ? "ON" : "BUSY/OFF",
+         backend.settings().tally_intercom.bind_port);
+    if (!backend.is_multicam_running()) {
+        blog(LOG_WARNING, "[obs-lanvid] Multi-Cam Hub could not bind UDP :%u (port already in use?)",
+             backend.settings().multicam.base_port);
+    }
+    if (backend.settings().tally_intercom.enabled && !backend.intercom_live_state().server_running) {
+        blog(LOG_WARNING,
+             "[obs-lanvid] Tally/Intercom server could not bind UDP :%u — another app (e.g. LanVid Intercom) is using this port; auto-retrying every 2 s.",
+             backend.settings().tally_intercom.bind_port);
+    }
     return true;
 }
 

@@ -49,6 +49,52 @@ void copy_cstr(char (&dst)[N], const std::string& src) {
     std::snprintf(dst, N, "%s", src.c_str());
 }
 
+std::string trim_ws(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+bool parse_ip_port(const std::string& token, uint16_t default_port, std::string& out_ip, uint16_t& out_port) {
+    const std::string t = trim_ws(token);
+    if (t.empty()) return false;
+    const size_t colon = t.rfind(':');
+    if (colon != std::string::npos) {
+        const std::string ip = trim_ws(t.substr(0, colon));
+        const std::string pstr = trim_ws(t.substr(colon + 1));
+        if (ip.empty() || pstr.empty()) return false;
+        try {
+            const int p = std::stoi(pstr);
+            if (p <= 0 || p > 65535) return false;
+            out_ip = ip;
+            out_port = uint16_t(p);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+    if (default_port == 0 || t.find('.') == std::string::npos) return false;
+    out_ip = t;
+    out_port = default_port;
+    return true;
+}
+
+std::vector<std::string> split_targets_csv(const std::string& csv) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (start <= csv.size()) {
+        size_t end = csv.find_first_of(",;\n", start);
+        if (end == std::string::npos) end = csv.size();
+        const std::string tok = trim_ws(csv.substr(start, end - start));
+        if (!tok.empty()) out.push_back(tok);
+        if (end == csv.size()) break;
+        start = end + 1;
+    }
+    return out;
+}
+
 }  // namespace
 
 SdkLanVidBackend::SdkLanVidBackend() : config_path_(default_config_file_path()) {
@@ -149,10 +195,13 @@ void SdkLanVidBackend::restart_advertiser_locked() {
     if (!settings_.network.enable_udp_discovery && !settings_.network.enable_mdns) return;
     const uint16_t d_vid = settings_.network.enable_udp_discovery ? settings_.network.discovery_port_video : 0;
     const uint16_t d_leg = settings_.network.enable_udp_discovery ? settings_.network.discovery_port_legacy : 0;
-    const bool ok = advertiser_.start(settings_.multicam.base_port, settings_.network.device_name,
+    const uint16_t tport = settings_.tally_intercom.enabled ? settings_.tally_intercom.bind_port : 0;
+    const uint16_t vport = (mc_running_ && mc_bound_port_ != 0) ? mc_bound_port_ : settings_.multicam.base_port;
+    const bool ok = advertiser_.start(vport, settings_.network.device_name,
                                       d_vid, d_leg, settings_.network.primary_nic_ip,
-                                      settings_.network.enable_mdns, lv_get_cpu_simd_info());
-    append_log_locked(ok ? ("LAN Discovery advertiser active (UDP :" + std::to_string(d_vid) + "/:" +
+                                      settings_.network.enable_mdns, lv_get_cpu_simd_info(), tport);
+    append_log_locked(ok ? ("LAN Discovery advertiser active (video :" + std::to_string(vport) +
+                            ", UDP :" + std::to_string(d_vid) + "/:" +
                             std::to_string(d_leg) + ", mDNS=" + (settings_.network.enable_mdns ? "ON" : "OFF") + ")")
                          : "LAN Discovery advertiser could not bind UDP discovery ports.");
 }
@@ -162,19 +211,36 @@ void SdkLanVidBackend::start_poll_thread() {
     poll_stop_.store(false, std::memory_order_release);
     poll_thread_ = std::thread([this]() {
         int retry_ticks = 0;
+        int sync_ticks = 0;
+        int idr_ticks = 0;
         while (!poll_stop_.load(std::memory_order_acquire)) {
             bool need_retry = false;
+            const bool do_telemetry_sync = (++sync_ticks >= 20);  // 5 Hz (200 ms) instead of 100 Hz!
+            if (do_telemetry_sync) sync_ticks = 0;
             {
                 std::lock_guard<std::mutex> tlk(tally_mu_);
                 if (tally_) {
                     lv_tally_intercom_poll(tally_);
-                    if (mc_ && mc_running_) {
+                    if (do_telemetry_sync && mc_ && mc_running_.load(std::memory_order_acquire)) {
                         lv_multicam_sync_tally_telemetry(mc_, tally_);
                     }
                     retry_ticks = 0;
                 } else if (++retry_ticks >= 200) {  // ~2 s auto-retry if :5022 was temporarily busy
                     retry_ticks = 0;
                     need_retry = true;
+                }
+            }
+            // Apply any camera-requested static/adaptive playout delay as soon as its slot binds!
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (mc_ && mc_running_.load(std::memory_order_acquire) && !pending_cam_playout_.empty()) {
+                    for (auto it = pending_cam_playout_.begin(); it != pending_cam_playout_.end();) {
+                        if (apply_camera_playout_locked(it->first, it->second.first, it->second.second)) {
+                            it = pending_cam_playout_.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
                 }
             }
             if (need_retry) {
@@ -187,6 +253,34 @@ void SdkLanVidBackend::start_poll_thread() {
                 }
                 if (want_enabled) {
                     start_tally_intercom(retry_cfg);
+                }
+            }
+            // Fast IDR lock-on: if a camera is bound on :5006 but awaiting its first decoded frame
+            // (joined mid-GOP on H.264/H.265), nudge PLI/IDR once per second so video appears immediately.
+            if (++idr_ticks >= 100) {
+                idr_ticks = 0;
+                std::vector<uint32_t> pending_cam_ids;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (mc_ && mc_running_.load(std::memory_order_acquire)) {
+                        const uint32_t cnt = lv_multicam_slot_count(mc_);
+                        for (uint32_t i = 0; i < cnt; ++i) {
+                            LV_MultiCamSlotInfo info{};
+                            if (lv_multicam_get_slot_info(mc_, i, &info) == LV_OK &&
+                                info.bound && !info.streaming) {
+                                lv_multicam_force_idr(mc_, i);
+                                if (info.camera_id != 0) pending_cam_ids.push_back(info.camera_id);
+                            }
+                        }
+                    }
+                }
+                if (!pending_cam_ids.empty()) {
+                    std::lock_guard<std::mutex> tlk(tally_mu_);
+                    if (tally_) {
+                        for (uint32_t cid : pending_cam_ids) {
+                            lv_tally_intercom_request_keyframe(tally_, cid);
+                        }
+                    }
                 }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -307,8 +401,8 @@ RuntimeDiagnostics SdkLanVidBackend::runtime_diagnostics() const {
     d.plugin_version = OBS_LANVID_VERSION;
     d.sdk_version = lv_get_version_string();
     d.protocol_version = "LVSP v1 / LVC";
-    d.backend_mode = is_ukrainian() ? "Живий рушій LanVid Video SDK v3.0.0"
-                                    : "Live LanVid Video SDK v3.0.0 Engine";
+    d.backend_mode = is_ukrainian() ? (std::string("Живий рушій LanVid Video SDK v") + d.sdk_version)
+                                    : (std::string("Live LanVid Video SDK v") + d.sdk_version + " Engine");
     d.platform_os = QSysInfo::prettyProductName().toStdString();
     d.hostname = QSysInfo::machineHostName().toStdString();
     d.cpu_simd = lv_get_cpu_simd_info();
@@ -467,6 +561,7 @@ std::vector<DiscoveredPeer> SdkLanVidBackend::scan_lan_peers(int timeout_ms) {
 
     scan_one(port_vid, "video");
     if (port_leg != port_vid) scan_one(port_leg, "");
+    if (port_vid != 5025 && port_leg != 5025) scan_one(5025, "intercom");
 
     std::lock_guard<std::mutex> lk(mu_);
     peers_ = found;
@@ -483,11 +578,20 @@ std::vector<DiscoveredPeer> SdkLanVidBackend::last_discovered_peers() const {
 std::string SdkLanVidBackend::build_connection_qr_uri() const {
     std::lock_guard<std::mutex> lk(mu_);
     const std::string ip = preferred_lan_ip_locked();
+    const uint16_t vport = (mc_running_ && mc_bound_port_ != 0) ? mc_bound_port_ : settings_.multicam.base_port;
     std::ostringstream os;
     os << "lanvid://connect?host=" << url_encode(ip)
-       << "&vport=" << settings_.multicam.base_port;
+       << "&vport=" << vport;
     if (settings_.tally_intercom.enabled && settings_.tally_intercom.bind_port != 0) {
         os << "&tport=" << settings_.tally_intercom.bind_port;
+    }
+    if (!settings_.tally_intercom.enable_voice_intercom &&
+        !settings_.tally_intercom.external_intercom_host.empty()) {
+        const uint16_t iport = settings_.tally_intercom.external_intercom_port
+                                   ? settings_.tally_intercom.external_intercom_port
+                                   : 5024;
+        os << "&ihost=" << url_encode(settings_.tally_intercom.external_intercom_host)
+           << "&iport=" << iport;
     }
     if (!settings_.network.device_name.empty()) {
         os << "&name=" << url_encode(settings_.network.device_name);
@@ -517,7 +621,8 @@ bool SdkLanVidBackend::start_multicam(const MultiCamConfig& cfg) {
                                     ? settings_.network.primary_nic_ip
                                     : cfg.bind_ip;
     copy_cstr(raw.bind_ip, bind_ip.empty() ? "0.0.0.0" : bind_ip);
-    raw.base_port = cfg.base_port ? cfg.base_port : 5006;
+    const uint16_t requested_port = cfg.base_port ? cfg.base_port : 5006;
+    raw.base_port = requested_port;
     raw.port_mode = (cfg.port_mode == MultiCamPortMode::SequentialPorts) ? 1 : 0;
     raw.max_slots = std::clamp(cfg.max_slots, 1u, 16u);
     raw.auto_assign = cfg.auto_assign ? 1 : 0;
@@ -526,17 +631,54 @@ bool SdkLanVidBackend::start_multicam(const MultiCamConfig& cfg) {
     raw.vcam_placeholder = settings_.videobus.vcam_placeholder ? 1 : 0;
     copy_cstr(raw.video_bus_name, settings_.videobus.video_bus_name);
 
-    const int rc = lv_multicam_start(mc_, &raw);
-    mc_running_ = (rc == LV_OK);
-    if (mc_running_) {
+    int rc = lv_multicam_start(mc_, &raw);
+    if (rc != LV_OK && cfg.port_mode == MultiCamPortMode::SingleDemux) {
+        // Multi-app coexistence: if another local receiver already holds :5006, automatically
+        // fall back to the next free even video port (:5008, :5010, :5012) and advertise it via mDNS/QR.
+        for (uint16_t delta : {uint16_t(2), uint16_t(4), uint16_t(6)}) {
+            if (uint32_t(requested_port) + delta > 65500u) break;
+            raw.base_port = uint16_t(requested_port + delta);
+            rc = lv_multicam_start(mc_, &raw);
+            if (rc == LV_OK) break;
+        }
+    }
+    mc_running_.store(rc == LV_OK, std::memory_order_release);
+    if (mc_running_.load(std::memory_order_acquire)) {
+        const uint16_t actual = lv_multicam_bound_port(mc_);
+        mc_bound_port_ = actual ? actual : raw.base_port;
         for (uint32_t i = 0; i < raw.max_slots; ++i) {
-            lv_multicam_set_slot_playout(mc_, i, cfg.default_playout_delay_ms, cfg.default_playout_fixed ? 1 : 0);
+            uint32_t delay_ms = cfg.default_playout_delay_ms;
+            bool fixed = cfg.default_playout_fixed;
+            auto pit = slot_playout_override_.find(i);
+            if (pit != slot_playout_override_.end()) {
+                delay_ms = pit->second.first;
+                fixed = pit->second.second;
+            }
+            lv_multicam_set_slot_playout(mc_, i, delay_ms, fixed ? 1 : 0);
+            auto rit = slot_relays_.find(i);
+            if (rit != slot_relays_.end() && !rit->second.empty()) {
+                lv_multicam_clear_slot_relays(mc_, i);
+                for (const auto& tok : split_targets_csv(rit->second)) {
+                    std::string rip;
+                    uint16_t rport = 0;
+                    if (parse_ip_port(tok, 5008, rip, rport)) {
+                        lv_multicam_add_slot_relay(mc_, i, rip.c_str(), rport);
+                    }
+                }
+            }
         }
         restart_advertiser_locked();
-        append_log_locked("Multi-Cam Hub listening on UDP " + std::string(raw.bind_ip) + ":" +
-                          std::to_string(raw.base_port) + " (" + std::to_string(raw.max_slots) + " slots)");
+        if (mc_bound_port_ != requested_port) {
+            append_log_locked("Multi-Cam Hub port :" + std::to_string(requested_port) +
+                              " busy (another app running) -> auto-bound UDP " + std::string(raw.bind_ip) + ":" +
+                              std::to_string(mc_bound_port_) + " (" + std::to_string(raw.max_slots) + " slots)");
+        } else {
+            append_log_locked("Multi-Cam Hub listening on UDP " + std::string(raw.bind_ip) + ":" +
+                              std::to_string(mc_bound_port_) + " (" + std::to_string(raw.max_slots) + " slots)");
+        }
     } else {
-        append_log_locked("Multi-Cam Hub failed to bind UDP :" + std::to_string(raw.base_port) +
+        mc_bound_port_ = requested_port;
+        append_log_locked("Multi-Cam Hub failed to bind UDP :" + std::to_string(requested_port) +
                           " (" + lv_error_string(rc) + ")");
     }
     save_settings_to_file(config_path_, settings_);
@@ -562,13 +704,14 @@ std::vector<MultiCamSlotState> SdkLanVidBackend::multicam_slots() const {
     std::vector<MultiCamSlotState> out;
     const uint32_t n = (mc_ && mc_running_) ? lv_multicam_slot_count(mc_) : settings_.multicam.max_slots;
     out.reserve(n);
+    const uint16_t effective_base = (mc_running_ && mc_bound_port_ != 0) ? mc_bound_port_ : settings_.multicam.base_port;
     for (uint32_t i = 0; i < n; ++i) {
         MultiCamSlotState s;
         s.index = int32_t(i);
         s.label = "CAM " + std::to_string(i + 1);
         s.listen_port = settings_.multicam.port_mode == MultiCamPortMode::SequentialPorts
-                            ? uint16_t(settings_.multicam.base_port + 2 * i)
-                            : settings_.multicam.base_port;
+                            ? uint16_t(effective_base + 2 * i)
+                            : effective_base;
         s.playout_delay_ms = settings_.multicam.default_playout_delay_ms;
         s.playout_effective_ms = double(s.playout_delay_ms);
         s.playout_fixed_mode = settings_.multicam.default_playout_fixed;
@@ -576,6 +719,7 @@ std::vector<MultiCamSlotState> SdkLanVidBackend::multicam_slots() const {
                                                            : settings_.multicam.default_audio_target_ms;
         s.audio_volume = slot_audio_volume_.count(i) ? slot_audio_volume_.at(i) : 1.0f;
         s.conceal_mode = slot_conceal_.count(i) ? slot_conceal_.at(i) : settings_.multicam.default_conceal_mode;
+        s.relay_targets = slot_relays_.count(i) ? slot_relays_.at(i) : "";
 
         if (mc_ && mc_running_) {
             LV_MultiCamSlotInfo info{};
@@ -639,9 +783,37 @@ void SdkLanVidBackend::release_slot(uint32_t slot) {
     append_log_locked("Slot " + std::to_string(slot + 1) + " released.");
 }
 
+bool SdkLanVidBackend::apply_camera_playout_locked(uint32_t camera_id, uint32_t delay_ms, bool fixed_mode) {
+    if (!mc_ || !mc_running_.load(std::memory_order_acquire) || camera_id == 0) return false;
+    const uint32_t clamped = std::clamp<uint32_t>(delay_ms, 5, 500);
+    const uint32_t cnt = lv_multicam_slot_count(mc_);
+    for (uint32_t i = 0; i < cnt; ++i) {
+        LV_MultiCamSlotInfo info{};
+        if (lv_multicam_get_slot_info(mc_, i, &info) == LV_OK && info.bound && info.camera_id == camera_id) {
+            // Do not let a camera's default 33 ms connect sync silently shrink a larger playout delay
+            // explicitly configured in OBS Source Properties or Control Center!
+            auto oit = slot_playout_override_.find(i);
+            if (oit != slot_playout_override_.end() && clamped < oit->second.first) {
+                append_log_locked("Camera " + std::to_string(camera_id) + " (Slot " + std::to_string(i + 1) +
+                                  ") requested " + std::to_string(clamped) + " ms playout; keeping OBS override (" +
+                                  std::to_string(oit->second.first) + " ms)");
+                return true;
+            }
+            lv_multicam_set_slot_playout(mc_, i, clamped, fixed_mode ? 1 : 0);
+            append_log_locked("Camera " + std::to_string(camera_id) + " (Slot " + std::to_string(i + 1) +
+                              ") playout -> " + std::to_string(clamped) + " ms (" +
+                              (fixed_mode ? "Fixed" : "Adaptive Wi-Fi") + ")");
+            return true;
+        }
+    }
+    return false;
+}
+
 void SdkLanVidBackend::set_slot_playout(uint32_t slot, uint32_t delay_ms, bool fixed_mode) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (mc_ && mc_running_) lv_multicam_set_slot_playout(mc_, slot, delay_ms, fixed_mode ? 1 : 0);
+    const uint32_t clamped = std::clamp<uint32_t>(delay_ms, 5, 500);
+    slot_playout_override_[slot] = {clamped, fixed_mode};
+    if (mc_ && mc_running_.load(std::memory_order_acquire)) lv_multicam_set_slot_playout(mc_, slot, clamped, fixed_mode ? 1 : 0);
 }
 
 void SdkLanVidBackend::set_slot_audio(uint32_t slot, double target_ms, float volume) {
@@ -697,6 +869,42 @@ bool SdkLanVidBackend::save_slot_screenshot(uint32_t slot, const std::string& pa
     std::lock_guard<std::mutex> lk(mu_);
     append_log_locked("Saved live screenshot of Slot " + std::to_string(slot + 1) + " -> " + path);
     return true;
+}
+
+uint16_t SdkLanVidBackend::multicam_bound_port() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return (mc_running_ && mc_bound_port_ != 0) ? mc_bound_port_ : settings_.multicam.base_port;
+}
+
+void SdkLanVidBackend::set_slot_relay(uint32_t slot, const std::string& targets_csv) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto tokens = split_targets_csv(targets_csv);
+    std::string normalized;
+    if (mc_ && mc_running_) {
+        lv_multicam_clear_slot_relays(mc_, slot);
+    }
+    int added = 0;
+    for (const auto& tok : tokens) {
+        std::string ip;
+        uint16_t port = 0;
+        if (!parse_ip_port(tok, 5008, ip, port)) continue;
+        if (!normalized.empty()) normalized += ", ";
+        normalized += ip + ":" + std::to_string(port);
+        if (mc_ && mc_running_) {
+            if (lv_multicam_add_slot_relay(mc_, slot, ip.c_str(), port) == LV_OK) ++added;
+        }
+    }
+    if (normalized.empty()) slot_relays_.erase(slot);
+    else slot_relays_[slot] = normalized;
+    append_log_locked("Slot " + std::to_string(slot + 1) +
+                      (normalized.empty() ? " UDP relay cleared."
+                                          : (" UDP relay -> " + normalized + " (" + std::to_string(added) + " active)")));
+}
+
+std::string SdkLanVidBackend::slot_relay(uint32_t slot) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = slot_relays_.find(slot);
+    return it != slot_relays_.end() ? it->second : "";
 }
 
 CameraControlState SdkLanVidBackend::camera_control_state(uint32_t camera_id) const {
@@ -768,14 +976,19 @@ bool SdkLanVidBackend::send_video_config_sync(const VideoConfigSyncState& cfg) {
         if (tally_) rc = lv_tally_intercom_send_video_config_sync(tally_, &raw);
     }
 
-    if (mc_ && mc_running_ && next.assigned_cam_number > 0) {
+    if (mc_ && mc_running_) {
+        std::lock_guard<std::mutex> lk(mu_);
+        pending_cam_playout_.erase(next.camera_id);
         const uint32_t cnt = lv_multicam_slot_count(mc_);
         for (uint32_t i = 0; i < cnt; ++i) {
             LV_MultiCamSlotInfo info{};
             if (lv_multicam_get_slot_info(mc_, i, &info) == LV_OK && info.camera_id == next.camera_id) {
-                lv_multicam_set_slot_assigned_camera(mc_, i, next.assigned_cam_number,
-                                                     next.assigned_cam_tag.c_str(), next.badge_accent_rgba.data());
-                lv_multicam_set_slot_playout(mc_, i, next.video_delay_ms, next.fixed_delay_mode ? 1 : 0);
+                if (next.assigned_cam_number > 0) {
+                    lv_multicam_set_slot_assigned_camera(mc_, i, next.assigned_cam_number,
+                                                         next.assigned_cam_tag.c_str(), next.badge_accent_rgba.data());
+                }
+                lv_multicam_set_slot_playout(mc_, i, std::clamp<uint32_t>(next.video_delay_ms, 5, 500),
+                                             next.fixed_delay_mode ? 1 : 0);
                 break;
             }
         }
@@ -828,10 +1041,21 @@ bool SdkLanVidBackend::start_sender(bool is_preview, const SenderChannelConfig& 
     scfg.keyframe_interval = std::clamp(effective.keyframe_interval, 1u, 600u);
 
     int rc = LV_ERR_INTERNAL;
+    int extra_added = 0;
     {
         std::lock_guard<std::mutex> lk(tx_mu);
         lv_sender_set_network_interfaces(h, effective.primary_nic_ip.c_str(), effective.secondary_nic_ip.c_str());
+        lv_sender_clear_extra_destinations(h);
         rc = lv_sdk_sender_start(h, &scfg);
+        if (rc == LV_OK) {
+            for (const auto& tok : effective.extra_destinations) {
+                std::string eip;
+                uint16_t eport = 0;
+                if (parse_ip_port(tok, scfg.dest_port, eip, eport)) {
+                    if (lv_sender_add_destination(h, eip.c_str(), eport) == LV_OK) ++extra_added;
+                }
+            }
+        }
     }
 
     const bool ok = (rc == LV_OK);
@@ -846,7 +1070,8 @@ bool SdkLanVidBackend::start_sender(bool is_preview, const SenderChannelConfig& 
         dst.enabled = ok;
         save_settings_to_file(config_path_, settings_);
         append_log_locked(std::string(is_preview ? "Preview TX " : "Main TX ") +
-                          (ok ? ("started -> " + std::string(scfg.dest_ip) + ":" + std::to_string(scfg.dest_port))
+                          (ok ? ("started -> " + std::string(scfg.dest_ip) + ":" + std::to_string(scfg.dest_port) +
+                                 (extra_added > 0 ? (" (+" + std::to_string(extra_added) + " fan-out)") : ""))
                               : ("failed: " + std::string(lv_error_string(rc)))));
         cb = sender_life_cb_;
     }
@@ -915,6 +1140,44 @@ void SdkLanVidBackend::force_sender_keyframe(bool is_preview) {
     }
 }
 
+void SdkLanVidBackend::set_sender_extra_destinations(bool is_preview,
+                                                     const std::vector<std::string>& targets) {
+    uint16_t def_port = 5006;
+    std::vector<std::string> clean;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& dst = is_preview ? settings_.preview_output : settings_.main_output;
+        def_port = dst.dest_port ? dst.dest_port : 5006;
+        for (const auto& t : targets) {
+            std::string ip;
+            uint16_t port = 0;
+            if (parse_ip_port(t, def_port, ip, port)) {
+                clean.push_back(ip + ":" + std::to_string(port));
+            }
+        }
+        dst.extra_destinations = clean;
+        save_settings_to_file(config_path_, settings_);
+    }
+
+    LvSenderHandle* h = is_preview ? tx_pvw_ : tx_main_;
+    std::mutex& tx_mu = is_preview ? tx_pvw_mu_ : tx_main_mu_;
+    int added = 0;
+    if (h) {
+        std::lock_guard<std::mutex> lk(tx_mu);
+        lv_sender_clear_extra_destinations(h);
+        for (const auto& entry : clean) {
+            std::string ip;
+            uint16_t port = 0;
+            if (parse_ip_port(entry, def_port, ip, port)) {
+                if (lv_sender_add_destination(h, ip.c_str(), port) == LV_OK) ++added;
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    append_log_locked(std::string(is_preview ? "Preview TX " : "Main TX ") +
+                      "extra fan-out targets updated (" + std::to_string(added) + " active).");
+}
+
 bool SdkLanVidBackend::start_tally_intercom(const TallyIntercomConfig& cfg) {
     intercom_audio_.stop();
     {
@@ -926,9 +1189,11 @@ bool SdkLanVidBackend::start_tally_intercom(const TallyIntercomConfig& cfg) {
         tally_ = lv_tally_intercom_create_studio(cfg.bind_port ? cfg.bind_port : 5022);
         if (tally_) {
             lv_tally_intercom_set_wifi_redundancy(tally_, cfg.wifi_redundancy ? 1 : 0, cfg.wifi_stagger_us);
-            lv_intercom_set_state(tally_, (cfg.talk_active || cfg.all_call) ? 1 : 0, cfg.listen_muted ? 1 : 0,
+            const bool voice_on = cfg.enable_voice_intercom;
+            lv_intercom_set_state(tally_, (voice_on && (cfg.talk_active || cfg.all_call)) ? 1 : 0,
+                                  (!voice_on || cfg.listen_muted) ? 1 : 0,
                                   cfg.rx_gain, cfg.sidetone_gain);
-            lv_tally_intercom_set_camera_intercom(tally_, 0, 0, 1, cfg.all_call ? 1 : 0);
+            lv_tally_intercom_set_camera_intercom(tally_, 0, 0, voice_on ? 1 : 0, (voice_on && cfg.all_call) ? 1 : 0);
             lv_tally_intercom_set_video_config_sync_callback(
                 tally_,
                 [](const LV_VideoConfigSync* vc, void* ud) {
@@ -946,15 +1211,24 @@ bool SdkLanVidBackend::start_tally_intercom(const TallyIntercomConfig& cfg) {
                     dst.resolution_preset = QualityPreset(std::clamp<int>(vc->resolution_preset, 0, 3));
                     dst.codec = CodecType(std::clamp<int>(vc->codec, 0, 2));
                     dst.camera_lens = CameraLens(std::clamp<int>(vc->camera_lens, 0, 3));
-                    if (vc->video_delay_ms >= 5) dst.video_delay_ms = vc->video_delay_ms;
-                    dst.fixed_delay_mode = (vc->fixed_delay_mode != 0);
+                    if (vc->video_delay_ms >= 5) {
+                        const uint32_t d_ms = std::clamp<uint32_t>(vc->video_delay_ms, 5, 500);
+                        const bool fixed = (vc->fixed_delay_mode != 0);
+                        dst.video_delay_ms = uint16_t(d_ms);
+                        dst.fixed_delay_mode = fixed;
+                        if (!self->apply_camera_playout_locked(vc->camera_id, d_ms, fixed)) {
+                            self->pending_cam_playout_[vc->camera_id] = {d_ms, fixed};
+                        } else {
+                            self->pending_cam_playout_.erase(vc->camera_id);
+                        }
+                    }
                 },
                 this);
         }
     }
 
     const bool ok = (tally_ != nullptr);
-    if (ok) {
+    if (ok && cfg.enable_voice_intercom) {
         intercom_audio_.start(
             cfg.mic_device_id, cfg.headphones_device_id,
             [this](const float* samples, int frames) {
@@ -975,8 +1249,10 @@ bool SdkLanVidBackend::start_tally_intercom(const TallyIntercomConfig& cfg) {
     if (ok || changed_state) {
         save_settings_to_file(config_path_, settings_);
     }
-    append_log_locked(ok ? ("Tally & Intercom Studio Server listening on UDP :" +
-                            std::to_string(lv_tally_intercom_port(tally_)))
+    append_log_locked(ok ? ("Tally Studio Server listening on UDP :" +
+                            std::to_string(lv_tally_intercom_port(tally_)) +
+                            (cfg.enable_voice_intercom ? " (Tally + Voice Intercom)"
+                                                       : " (Tally & Optics only · External Intercom mode)"))
                          : ("Tally & Intercom failed to bind UDP :" + std::to_string(cfg.bind_port) +
                             " (will retry automatically)"));
     return ok;
@@ -1084,8 +1360,10 @@ void SdkLanVidBackend::set_camera_intercom(uint32_t camera_id, bool talk_to_cam,
 
 void SdkLanVidBackend::set_director_intercom_state(bool talk_active, bool latch_mode, bool all_call,
                                                    bool listen_muted, float rx_gain, float sidetone_gain) {
+    bool voice_on = true;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        voice_on = settings_.tally_intercom.enable_voice_intercom;
         settings_.tally_intercom.talk_active = talk_active;
         settings_.tally_intercom.latch_mode = latch_mode;
         settings_.tally_intercom.all_call = all_call;
@@ -1095,6 +1373,11 @@ void SdkLanVidBackend::set_director_intercom_state(bool talk_active, bool latch_
     }
     std::lock_guard<std::mutex> tlk(tally_mu_);
     if (tally_) {
+        if (!voice_on) {
+            lv_intercom_set_state(tally_, 0, 1, 0.0f, 0.0f);
+            lv_tally_intercom_set_camera_intercom(tally_, 0, 0, 0, 0);
+            return;
+        }
         bool any_direct_talk = false;
         LV_StudioCameraInfo raw[16]{};
         const int n = lv_tally_intercom_list_cameras(tally_, raw, 16);
@@ -1114,13 +1397,17 @@ void SdkLanVidBackend::set_director_intercom_state(bool talk_active, bool latch_
 
 void SdkLanVidBackend::set_tally_intercom_config(const TallyIntercomConfig& cfg) {
     bool need_restart = false;
+    bool port_changed = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        need_restart = (cfg.bind_port != settings_.tally_intercom.bind_port ||
+        port_changed = (cfg.bind_port != settings_.tally_intercom.bind_port);
+        need_restart = (port_changed ||
+                        cfg.enable_voice_intercom != settings_.tally_intercom.enable_voice_intercom ||
                         cfg.mic_device_id != settings_.tally_intercom.mic_device_id ||
                         cfg.headphones_device_id != settings_.tally_intercom.headphones_device_id);
         settings_.tally_intercom = cfg;
         save_settings_to_file(config_path_, settings_);
+        if (port_changed) restart_advertiser_locked();
     }
     bool server_running = false;
     {
@@ -1274,7 +1561,7 @@ void SdkLanVidBackend::set_sender_lifecycle_callback(SenderLifecycleCallback cb)
 
 bool SdkLanVidBackend::acquire_multicam_frame_bgra(uint32_t slot, std::vector<uint8_t>& out_buf,
                                                    int& out_w, int& out_h, uint64_t& inout_seq) {
-    if (!mc_ || !mc_running_) return false;
+    if (!mc_ || !mc_running_.load(std::memory_order_acquire)) return false;
     if (out_buf.empty()) out_buf.resize(1920u * 1080u * 4u);
     int w = 0, h = 0;
     int rc = lv_multicam_get_latest_frame_bgra(mc_, slot, out_buf.data(), out_buf.size(), &w, &h, &inout_seq);
@@ -1291,7 +1578,7 @@ bool SdkLanVidBackend::acquire_multicam_frame_bgra(uint32_t slot, std::vector<ui
 }
 
 int SdkLanVidBackend::pop_multicam_audio_pcm16(uint32_t slot, int16_t* out_stereo, int num_frames) {
-    if (!mc_ || !mc_running_) return 0;
+    if (!mc_ || !mc_running_.load(std::memory_order_acquire)) return 0;
     return lv_multicam_pop_slot_audio_pcm16(mc_, slot, out_stereo, num_frames);
 }
 

@@ -281,20 +281,28 @@ void DashboardNetworkPage::populatePeers(const std::vector<DiscoveredPeer>& peer
     peers_table_->setRowCount(int(peers.size()));
     for (int r = 0; r < int(peers.size()); ++r) {
         const auto& p = peers[size_t(r)];
-        peers_table_->setItem(r, 0, new QTableWidgetItem(QString::fromStdString(p.name)));
+        const QString role_tag = p.role.empty() ? "" : QString(" [%1]").arg(QString::fromStdString(p.role));
+        peers_table_->setItem(r, 0, new QTableWidgetItem(QString::fromStdString(p.name) + role_tag));
         peers_table_->setItem(r, 1, new QTableWidgetItem(
             QString("%1:%2").arg(QString::fromStdString(p.ip)).arg(p.port)));
         peers_table_->setItem(r, 2, new QTableWidgetItem(QString::fromStdString(p.os)));
         peers_table_->setItem(r, 3, new QTableWidgetItem(QString::fromStdString(p.simd)));
         peers_table_->setItem(r, 4, new QTableWidgetItem(QString("%1 ms").arg(p.rtt_ms)));
 
-        auto* use_btn = new QPushButton(L("Обрати для TX", "Use for TX"), peers_table_);
-        const QString ip = QString::fromStdString(p.ip);
-        const uint16_t port = p.port;
-        connect(use_btn, &QPushButton::clicked, this, [this, ip, port]() {
-            emit peerSelectedForTx(ip, port);
-        });
-        peers_table_->setCellWidget(r, 5, use_btn);
+        if (p.role == "intercom") {
+            auto* lbl = new QLabel(L("Інтерком", "Intercom"), peers_table_);
+            lbl->setAlignment(Qt::AlignCenter);
+            lbl->setProperty("role", "muted");
+            peers_table_->setCellWidget(r, 5, lbl);
+        } else {
+            auto* use_btn = new QPushButton(L("Обрати для TX", "Use for TX"), peers_table_);
+            const QString ip = QString::fromStdString(p.ip);
+            const uint16_t port = p.port;
+            connect(use_btn, &QPushButton::clicked, this, [this, ip, port]() {
+                emit peerSelectedForTx(ip, port);
+            });
+            peers_table_->setCellWidget(r, 5, use_btn);
+        }
     }
     peers_status_->setText(QString("%1 %2").arg(peers.size()).arg(L("пристроїв знайдено", "peers found")));
 }
@@ -311,7 +319,7 @@ void DashboardNetworkPage::refresh() {
     kpi_cams_.sub->setText(QString("%1 · UDP :%2")
                                .arg(backend_.is_multicam_running() ? L("Хаб активний", "Hub Running")
                                                                    : L("Зупинено", "Stopped"))
-                               .arg(s.multicam.base_port));
+                               .arg(backend_.multicam_bound_port()));
 
     const bool main_on = backend_.is_sender_running(false);
     const bool pvw_on = backend_.is_sender_running(true);
@@ -321,10 +329,23 @@ void DashboardNetworkPage::refresh() {
                              .arg(pvw_on ? "ON" : "OFF"));
 
     const auto ic = backend_.intercom_live_state();
-    kpi_tally_.value->setText(ic.server_running ? QString("UDP :%1").arg(ic.bound_port) : L("Вимк", "Off"));
-    kpi_tally_.sub->setText(s.tally_intercom.auto_sync_obs_tally
-                                ? L("Auto-Tally OBS: Увімк", "Auto-Tally OBS: On")
-                                : L("Ручний Tally", "Manual Tally"));
+    if (ic.server_running) {
+        kpi_tally_.value->setText(QString("UDP :%1").arg(ic.bound_port));
+        if (!s.tally_intercom.enable_voice_intercom) {
+            kpi_tally_.sub->setText(L("Tally+Оптика · Зовн. інтерком", "Tally+Optics · Ext. Intercom"));
+        } else {
+            kpi_tally_.sub->setText(s.tally_intercom.auto_sync_obs_tally
+                                        ? L("Auto-Tally OBS: Увімк", "Auto-Tally OBS: On")
+                                        : L("Ручний Tally", "Manual Tally"));
+        }
+    } else if (s.tally_intercom.enabled) {
+        kpi_tally_.value->setText(L("Порт :%1 зайнятий!", "Port :%1 busy!").arg(s.tally_intercom.bind_port));
+        kpi_tally_.sub->setText(L("Закрийте LanVid Intercom або змініть порт",
+                                  "Close LanVid Intercom or change port"));
+    } else {
+        kpi_tally_.value->setText(L("Вимк", "Off"));
+        kpi_tally_.sub->setText(L("Сервер зупинено", "Server stopped"));
+    }
 
     const auto iso = backend_.iso_videobus_state();
     kpi_iso_.value->setText(iso.recording_any ? "REC " + QString::fromStdString(iso.session_timecode)

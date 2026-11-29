@@ -52,6 +52,7 @@ MultiCamPage::MultiCamPage(ILanVidBackend& backend, QWidget* parent)
 
     hub_toggle_btn_ = new QPushButton(L("Зупинити хаб", "Stop Hub"), hub_card);
     hub_toggle_btn_->setProperty("btn", "success");
+    hub_port_badge_ = make_badge("UDP :5006", "ok", hub_card);
     port_mode_combo_ = new QComboBox(hub_card);
     port_mode_combo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     port_mode_combo_->setMinimumContentsLength(10);
@@ -69,6 +70,7 @@ MultiCamPage::MultiCamPage(ILanVidBackend& backend, QWidget* parent)
     auto_assign_chk_ = new QCheckBox(L("Автопризначення", "Auto-assign"), hub_card);
 
     bar1->addWidget(hub_toggle_btn_);
+    bar1->addWidget(hub_port_badge_);
     bar1->addWidget(port_mode_combo_, 1);
     bar1->addWidget(base_port_spin_);
     bar1->addWidget(max_slots_spin_);
@@ -132,6 +134,17 @@ MultiCamPage::MultiCamPage(ILanVidBackend& backend, QWidget* parent)
     pin_row->addWidget(insp_pin_ip_, 1);
     pin_row->addWidget(pin_btn);
 
+    auto* relay_row = new QHBoxLayout();
+    insp_relay_edit_ = new QLineEdit(insp_card);
+    insp_relay_edit_->setPlaceholderText("127.0.0.1:5008");
+    insp_relay_edit_->setToolTip(
+        L("Нульова перекодировка: ретрансляція сирого UDP-потоку камери в інші локальні/LAN застосунки (через кому)",
+          "Zero-transcode raw UDP packet relay of this camera to other local/LAN apps (comma-separated ip:port)"));
+    auto* relay_btn = new QPushButton(L("Релей", "Relay"), insp_card);
+    relay_btn->setProperty("compact", true);
+    relay_row->addWidget(insp_relay_edit_, 1);
+    relay_row->addWidget(relay_btn);
+
     insp_pixfmt_ = new QComboBox(insp_card);
     insp_pixfmt_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     insp_pixfmt_->setMinimumContentsLength(10);
@@ -154,6 +167,7 @@ MultiCamPage::MultiCamPage(ILanVidBackend& backend, QWidget* parent)
 
     col1->addRow(L("Мітка слота:", "Slot Label:"), insp_label_);
     col1->addRow(L("Закріплений IP:", "Pinned IP:"), pin_row);
+    col1->addRow(L("UDP Релей:", "UDP Relay:"), relay_row);
     col1->addRow(L("Формат пікселів:", "Pixel Format:"), insp_pixfmt_);
     col1->addRow(L("Маскування втрат:", "Concealment:"), insp_conceal_);
     col1->addRow(L("Таймаут кадру:", "Frame Timeout:"), insp_timeout_ms_);
@@ -170,7 +184,7 @@ MultiCamPage::MultiCamPage(ILanVidBackend& backend, QWidget* parent)
 
     auto* delay_row = new QHBoxLayout();
     insp_delay_slider_ = new QSlider(Qt::Horizontal, insp_card);
-    insp_delay_slider_->setRange(5, 250);
+    insp_delay_slider_->setRange(5, 500);
     insp_delay_val_ = new QLabel("33 ms", insp_card);
     insp_delay_val_->setMinimumWidth(46);
     delay_row->addWidget(insp_delay_slider_, 1);
@@ -178,7 +192,7 @@ MultiCamPage::MultiCamPage(ILanVidBackend& backend, QWidget* parent)
 
     auto* preset_row = new QHBoxLayout();
     preset_row->setSpacing(4);
-    for (int ms : {16, 33, 50, 80}) {
+    for (int ms : {16, 33, 50, 100, 150, 250}) {
         auto* b = new QPushButton(QString("%1 ms").arg(ms), insp_card);
         b->setProperty("compact", true);
         connect(b, &QPushButton::clicked, this, [this, ms]() {
@@ -199,7 +213,7 @@ MultiCamPage::MultiCamPage(ILanVidBackend& backend, QWidget* parent)
     insp_audio_vol_->setValue(100);
 
     col2->addRow(L("Режим Playout:", "Playout Mode:"), insp_playout_mode_);
-    col2->addRow(L("Затримка (5–250 мс):", "Delay (5–250 ms):"), delay_row);
+    col2->addRow(L("Затримка (5–500 мс):", "Delay (5–500 ms):"), delay_row);
     col2->addRow(L("Швидкі пресети:", "Quick Presets:"), preset_row);
     col2->addRow(L("Стан буфера:", "Buffer Health:"), insp_playout_stats_);
     col2->addRow(L("Аудіо-буфер (5–60 мс):", "Audio Buffer (5–60 ms):"), insp_audio_ms_);
@@ -250,6 +264,11 @@ MultiCamPage::MultiCamPage(ILanVidBackend& backend, QWidget* parent)
     });
     connect(pin_btn, &QPushButton::clicked, this, [this]() {
         backend_.pin_slot(uint32_t(selected_slot_), insp_pin_ip_->text().trimmed().toStdString());
+        refresh();
+    });
+    connect(relay_btn, &QPushButton::clicked, this, [this]() {
+        backend_.set_slot_relay(uint32_t(selected_slot_), insp_relay_edit_->text().trimmed().toStdString());
+        insp_relay_edit_->setText(QString::fromStdString(backend_.slot_relay(uint32_t(selected_slot_))));
         refresh();
     });
     connect(release_btn, &QPushButton::clicked, this, [this]() {
@@ -429,6 +448,7 @@ void MultiCamPage::populateInspector(const MultiCamSlotState& slot) {
     insp_header_->setText(QString("Slot %1 · %2").arg(slot.index + 1).arg(QString::fromStdString(slot.label)));
     if (!insp_label_->hasFocus()) insp_label_->setText(QString::fromStdString(slot.label));
     if (!insp_pin_ip_->hasFocus()) insp_pin_ip_->setText(QString::fromStdString(slot.pinned_ip));
+    if (!insp_relay_edit_->hasFocus()) insp_relay_edit_->setText(QString::fromStdString(slot.relay_targets));
     insp_playout_mode_->setCurrentIndex(slot.playout_fixed_mode ? 0 : 1);
     insp_delay_slider_->setValue(int(slot.playout_delay_ms));
     insp_delay_val_->setText(QString("%1 ms").arg(slot.playout_delay_ms));
@@ -440,10 +460,23 @@ void MultiCamPage::populateInspector(const MultiCamSlotState& slot) {
 
 void MultiCamPage::refresh() {
     const bool running = backend_.is_multicam_running();
+    const uint16_t bound_port = backend_.multicam_bound_port();
+    const uint16_t cfg_port = backend_.settings().multicam.base_port;
     hub_toggle_btn_->setText(running ? L("Зупинити хаб", "Stop Hub") : L("Запустити хаб", "Start Hub"));
     hub_toggle_btn_->setProperty("btn", running ? "danger" : "success");
     hub_toggle_btn_->style()->unpolish(hub_toggle_btn_);
     hub_toggle_btn_->style()->polish(hub_toggle_btn_);
+
+    if (!running) {
+        hub_port_badge_->setText(L("Зупинено", "Stopped"));
+        set_badge_role(hub_port_badge_, "stby");
+    } else if (bound_port != cfg_port) {
+        hub_port_badge_->setText(QString("AUTO :%1").arg(bound_port));
+        set_badge_role(hub_port_badge_, "warn");
+    } else {
+        hub_port_badge_->setText(QString("UDP :%1").arg(bound_port));
+        set_badge_role(hub_port_badge_, "ok");
+    }
 
     const auto sl = backend_.multicam_slots();
     rebuildGrid(sl.size());
@@ -490,6 +523,16 @@ void MultiCamPage::refresh() {
                                        .arg(s.playout_fixed_mode ? "Fixed" : "Adaptive")
                                        .arg(s.vcam_active ? " · vCam" : ""));
             c.vu->setLevelDbfs(s.audio_peak_dbfs);
+        } else if (s.bound && running) {
+            c.badge_tally->setText("SYNC");
+            set_badge_role(c.badge_tally, "warn");
+            c.sub_ip->setText(QString("%1:%2 · %3")
+                                  .arg(QString::fromStdString(s.sender_ip))
+                                  .arg(s.listen_port)
+                                  .arg(L("Підключено", "Connected")));
+            c.tech_line->setText(L("Очікування ключового кадру (IDR)...", "Waiting for IDR keyframe..."));
+            c.health_line->setText(s.pinned_ip.empty() ? "" : ("Pinned: " + QString::fromStdString(s.pinned_ip)));
+            c.vu->setLevelDbfs(s.audio_peak_dbfs);
         } else {
             c.sub_ip->setText(QString("%1 · UDP :%2")
                                   .arg(L("Вільний слот", "Empty Slot"))
@@ -502,8 +545,10 @@ void MultiCamPage::refresh() {
         // Sync table row
         table_->setItem(int(i), 0, new QTableWidgetItem(QString("CAM %1").arg(i + 1)));
         table_->setItem(int(i), 1, new QTableWidgetItem(QString::fromStdString(s.label)));
-        table_->setItem(int(i), 2, new QTableWidgetItem(s.streaming ? QString::fromStdString(s.sender_ip) : "—"));
-        table_->setItem(int(i), 3, new QTableWidgetItem(s.streaming ? QString("%1×%2@%3").arg(s.width).arg(s.height).arg(int(s.fps + 0.5)) : "—"));
+        table_->setItem(int(i), 2, new QTableWidgetItem((s.streaming || s.bound) ? QString::fromStdString(s.sender_ip) : "—"));
+        table_->setItem(int(i), 3, new QTableWidgetItem(
+            s.streaming ? QString("%1×%2@%3").arg(s.width).arg(s.height).arg(int(s.fps + 0.5))
+                        : (s.bound ? L("Очікування IDR...", "Waiting IDR...") : "—")));
         table_->setItem(int(i), 4, new QTableWidgetItem(s.streaming ? QString::fromStdString(s.codec) : "—"));
         table_->setItem(int(i), 5, new QTableWidgetItem(s.streaming ? QString("%1 Mbps").arg(s.bitrate_mbps, 0, 'f', 1) : "—"));
         table_->setItem(int(i), 6, new QTableWidgetItem(s.streaming ? QString("%1 ms").arg(s.latency_ms, 0, 'f', 1) : "—"));

@@ -98,28 +98,62 @@ LanAdvertiser::~LanAdvertiser() {
     stop();
 }
 
-void LanAdvertiser::start_mdns(uint16_t video_stream_port, const std::string& device_name) {
+void LanAdvertiser::start_mdns(uint16_t video_stream_port, uint16_t tally_port, const std::string& device_name) {
 #if defined(__APPLE__)
+    stop_mdns();
     DNSServiceRef ref = nullptr;
-    const std::string name = device_name.empty() ? "OBS Studio — LanVid" : device_name;
-    const std::string txt_role = "role=video";
-    std::vector<uint8_t> txt;
-    txt.push_back(uint8_t(txt_role.size()));
-    txt.insert(txt.end(), txt_role.begin(), txt_role.end());
+    std::string name = device_name.empty() ? "OBS Studio - LanVid" : device_name;
+    // Replace UTF-8 em-dash (U+2014) with ASCII hyphen for maximum Android NSD / router compatibility
+    for (size_t pos = 0; (pos = name.find("\xE2\x80\x94", pos)) != std::string::npos;) {
+        name.replace(pos, 3, "-");
+    }
+
+    TXTRecordRef txt_rec;
+    TXTRecordCreate(&txt_rec, 0, nullptr);
+    auto add_txt = [&](const char* k, const std::string& v) {
+        if (!v.empty() && v.size() <= 255) {
+            TXTRecordSetValue(&txt_rec, k, uint8_t(v.size()), v.data());
+        }
+    };
+    add_txt("role", "video");
+    add_txt("vport", std::to_string(video_stream_port));
+    if (tally_port != 0) add_txt("tport", std::to_string(tally_port));
+    add_txt("proto", "lvsp1");
+    add_txt("ver", OBS_LANVID_VERSION);
+    add_txt("app", "obs-lanvid");
+
     const DNSServiceErrorType err = DNSServiceRegister(
         &ref, 0, 0, name.c_str(), "_lanvid._udp", nullptr, nullptr,
-        htons(video_stream_port), uint16_t(txt.size()), txt.data(), nullptr, nullptr);
-    if (err == kDNSServiceErr_NoError) {
-        mdns_handle_ = ref;
+        htons(video_stream_port), TXTRecordGetLength(&txt_rec), TXTRecordGetBytesPtr(&txt_rec),
+        nullptr, nullptr);
+    TXTRecordDeallocate(&txt_rec);
+    if (err != kDNSServiceErr_NoError || !ref) return;
+
+    mdns_handle_ = ref;
+    mdns_stop_.store(false, std::memory_order_release);
+    const int fd = DNSServiceRefSockFD(ref);
+    if (fd >= 0) {
+        mdns_thread_ = std::thread([this, ref, fd]() {
+            while (!mdns_stop_.load(std::memory_order_acquire)) {
+                pollfd pfd{fd, POLLIN, 0};
+                const int r = ::poll(&pfd, 1, 100);
+                if (r > 0 && (pfd.revents & POLLIN)) {
+                    if (DNSServiceProcessResult(ref) != kDNSServiceErr_NoError) break;
+                }
+            }
+        });
     }
 #else
     (void)video_stream_port;
+    (void)tally_port;
     (void)device_name;
 #endif
 }
 
 void LanAdvertiser::stop_mdns() {
 #if defined(__APPLE__)
+    mdns_stop_.store(true, std::memory_order_release);
+    if (mdns_thread_.joinable()) mdns_thread_.join();
     if (mdns_handle_) {
         DNSServiceRefDeallocate(static_cast<DNSServiceRef>(mdns_handle_));
         mdns_handle_ = nullptr;
@@ -129,12 +163,13 @@ void LanAdvertiser::stop_mdns() {
 
 bool LanAdvertiser::start(uint16_t video_stream_port, const std::string& device_name,
                           uint16_t video_discovery_port, uint16_t legacy_discovery_port,
-                          const std::string& bind_ip, bool enable_mdns, const std::string& simd_info) {
+                          const std::string& bind_ip, bool enable_mdns, const std::string& simd_info,
+                          uint16_t tally_port) {
     stop();
     ensure_wsa();
 
     if (enable_mdns && video_stream_port != 0) {
-        start_mdns(video_stream_port, device_name);
+        start_mdns(video_stream_port, tally_port, device_name);
     }
 
     std::vector<RawSock> sockets;

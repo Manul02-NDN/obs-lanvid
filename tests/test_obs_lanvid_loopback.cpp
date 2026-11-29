@@ -192,11 +192,77 @@ int main(int argc, char* argv[]) {
         return fail("Telemetry snapshot list is empty");
     }
 
+    // 4. Verify Split Intercom QR URI + Multi-Target Fan-Out + Multi-Cam Raw UDP Slot Relay
+    {
+        auto split_ti = backend.settings().tally_intercom;
+        split_ti.enable_voice_intercom = false;
+        split_ti.external_intercom_host = "192.168.50.109";
+        split_ti.external_intercom_port = 5024;
+        backend.set_tally_intercom_config(split_ti);
+        const std::string qr = backend.build_connection_qr_uri();
+        if (qr.find("ihost=192.168.50.109&iport=5024") == std::string::npos ||
+            qr.find("vport=15506") == std::string::npos) {
+            lv_tally_intercom_destroy(cam_client);
+            return fail("Split intercom QR URI missing vport or ihost/iport");
+        }
+
+        // Spin up two extra raw SDK receivers:
+        //   - rx_fanout on :15508 receives directly via sender fan-out
+        //   - rx_relay  on :15510 receives relayed packets from Multi-Cam Hub Slot 0
+        LvReceiverHandle* rx_fanout = lv_receiver_create();
+        LvReceiverHandle* rx_relay = lv_receiver_create();
+        LV_ReceiverConfig rcfg{};
+        lv_sdk_receiver_config_default(&rcfg);
+        std::snprintf(rcfg.bind_ip, sizeof(rcfg.bind_ip), "127.0.0.1");
+        rcfg.enable_discovery = 0;
+        rcfg.bind_port = 15508;
+        int rc1 = lv_sdk_receiver_start(rx_fanout, &rcfg);
+        rcfg.bind_port = 15510;
+        int rc2 = lv_sdk_receiver_start(rx_relay, &rcfg);
+        if (rc1 != LV_OK || rc2 != LV_OK) {
+            lv_receiver_destroy(rx_fanout);
+            lv_receiver_destroy(rx_relay);
+            lv_tally_intercom_destroy(cam_client);
+            return fail("Failed to start fan-out / relay verification receivers");
+        }
+
+        backend.set_sender_extra_destinations(false, {"127.0.0.1:15508"});
+        backend.set_slot_relay(0, "127.0.0.1:15510");
+
+        std::vector<uint8_t> tmp_buf(size_t(kW) * size_t(kH) * 4);
+        int fanout_ok = 0, relay_ok = 0;
+        uint32_t fid_fanout = 0, fid_relay = 0;
+        for (int i = 0; i < 20; ++i) {
+            const uint32_t ts = uint32_t((30 + i) * 33333);
+            backend.push_sender_video_packed(false, bgra.data(), kW * 4, kW, kH,
+                                             obs_lanvid::PixelFormat::Bgra8888, ts);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            int fw = 0, fh = 0;
+            if (lv_receiver_get_latest_frame(rx_fanout, tmp_buf.data(), tmp_buf.size(), &fw, &fh, &fid_fanout, 0) == 1 &&
+                fw == kW) {
+                ++fanout_ok;
+            }
+            if (lv_receiver_get_latest_frame(rx_relay, tmp_buf.data(), tmp_buf.size(), &fw, &fh, &fid_relay, 0) == 1 &&
+                fw == kW) {
+                ++relay_ok;
+            }
+        }
+        lv_receiver_stop(rx_fanout);
+        lv_receiver_stop(rx_relay);
+        lv_receiver_destroy(rx_fanout);
+        lv_receiver_destroy(rx_relay);
+        std::cout << "[INFO] Fan-out RX frames=" << fanout_ok << " | Slot-relay RX frames=" << relay_ok << "\n";
+        if (fanout_ok < 2 || relay_ok < 2) {
+            lv_tally_intercom_destroy(cam_client);
+            return fail("Multi-target sender fan-out or Multi-Cam slot relay did not deliver frames");
+        }
+    }
+
     lv_tally_intercom_destroy(cam_client);
     backend.stop_sender(false);
     backend.stop_tally_intercom();
     backend.stop_multicam();
 
-    std::cout << "[PASS] obs-lanvid live SDK loopback test (Video + Stereo Audio + Tally + Control + ConfigSync + Screenshot + Telemetry)\n";
+    std::cout << "[PASS] obs-lanvid live SDK loopback test (Video + Stereo Audio + Tally + Control + ConfigSync + Fan-Out + Slot Relay + Split-Intercom QR)\n";
     return 0;
 }

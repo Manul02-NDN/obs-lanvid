@@ -56,6 +56,9 @@ public:
     void set_preview_slot(int slot) override;
     void force_slot_idr(uint32_t slot) override;
     bool save_slot_screenshot(uint32_t slot, const std::string& path) override;
+    uint16_t multicam_bound_port() const override;
+    void set_slot_relay(uint32_t slot, const std::string& targets_csv) override;
+    std::string slot_relay(uint32_t slot) const override;
 
     CameraControlState camera_control_state(uint32_t camera_id) const override;
     bool send_camera_control(const CameraControlState& ctl) override;
@@ -69,6 +72,7 @@ public:
     void update_sender_live(bool is_preview, int quality, uint32_t bitrate_kbps,
                             int fec_group_size, bool aimd_enabled, int q_min, int q_max) override;
     void force_sender_keyframe(bool is_preview) override;
+    void set_sender_extra_destinations(bool is_preview, const std::vector<std::string>& targets) override;
 
     bool start_tally_intercom(const TallyIntercomConfig& cfg) override;
     void stop_tally_intercom() override;
@@ -118,13 +122,14 @@ private:
     void append_log_locked(const std::string& msg);
     std::string preferred_lan_ip_locked() const;
     void update_telemetry_histories_locked();
+    bool apply_camera_playout_locked(uint32_t camera_id, uint32_t delay_ms, bool fixed_mode);
 
     mutable std::mutex mu_;
     PluginSettings settings_;
     std::string config_path_;
 
     LvMultiCamHandle* mc_ = nullptr;
-    bool mc_running_ = false;
+    std::atomic<bool> mc_running_{false};
     int program_slot_ = 0;
     int preview_slot_ = -1;
 
@@ -145,11 +150,15 @@ private:
 
     std::map<uint32_t, CameraControlState> cam_controls_;
     std::map<uint32_t, VideoConfigSyncState> cam_configs_;
+    std::map<uint32_t, std::pair<uint32_t, bool>> pending_cam_playout_;
+    std::map<uint32_t, std::pair<uint32_t, bool>> slot_playout_override_;
     std::map<uint32_t, bool> cam_manual_override_;
     std::map<uint32_t, bool> cam_high_bright_;
     std::map<uint32_t, double> slot_audio_target_ms_;
     std::map<uint32_t, float> slot_audio_volume_;
     std::map<uint32_t, ConcealmentMode> slot_conceal_;
+    std::map<uint32_t, std::string> slot_relays_;
+    uint16_t mc_bound_port_ = 5006;
 
     std::vector<DiscoveredPeer> peers_;
     std::map<std::string, StreamTelemetry> telemetry_;

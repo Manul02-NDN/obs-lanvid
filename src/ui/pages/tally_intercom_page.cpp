@@ -42,6 +42,7 @@ TallyIntercomPage::TallyIntercomPage(ILanVidBackend& backend, QWidget* parent)
     port_spin_ = new QSpinBox(srv_card);
     port_spin_->setRange(1024, 65535);
     port_spin_->setPrefix("UDP :");
+    server_status_badge_ = make_badge("UDP :5022", "ok", srv_card);
     auto_obs_tally_chk_ = new QCheckBox(L("Авто-синхронізація Tally зі сценами OBS (PVW/PGM)",
                                           "Auto-sync Tally with OBS scenes (PVW/PGM)"), srv_card);
     high_bright_chk_ = new QCheckBox(L("Висока яскравість Tally", "High-Bright Tally"), srv_card);
@@ -51,6 +52,11 @@ TallyIntercomPage::TallyIntercomPage(ILanVidBackend& backend, QWidget* parent)
     r1->addWidget(high_bright_chk_);
     r1->addStretch();
     srv_lay->addLayout(r1);
+
+    auto* status_row = new QHBoxLayout();
+    status_row->addWidget(server_status_badge_);
+    status_row->addStretch();
+    srv_lay->addLayout(status_row);
 
     auto* r2 = new QHBoxLayout();
     r2->setSpacing(10);
@@ -71,6 +77,35 @@ TallyIntercomPage::TallyIntercomPage(ILanVidBackend& backend, QWidget* parent)
     r2->addWidget(codec_combo_);
     r2->addStretch();
     srv_lay->addLayout(r2);
+
+    auto* r3 = new QHBoxLayout();
+    r3->setSpacing(10);
+    voice_mode_combo_ = new QComboBox(srv_card);
+    voice_mode_combo_->addItem(L("Вбудований в OBS (Mic + Навушники)", "Built-in OBS (Mic + Headphones)"), 1);
+    voice_mode_combo_->addItem(L("Зовнішній LanVid Intercom (OBS лише Tally і оптика)",
+                                 "External LanVid Intercom (OBS Tally & Optics only)"), 0);
+    r3->addWidget(new QLabel(L("Маршрут голосу:", "Voice Routing:"), srv_card));
+    r3->addWidget(voice_mode_combo_, 1);
+    r3->addStretch();
+    srv_lay->addLayout(r3);
+
+    ext_ic_row_widget_ = new QWidget(srv_card);
+    auto* r4 = new QHBoxLayout(ext_ic_row_widget_);
+    r4->setContentsMargins(0, 0, 0, 0);
+    r4->setSpacing(8);
+    ext_ic_host_ = new QLineEdit(ext_ic_row_widget_);
+    ext_ic_host_->setPlaceholderText("192.168.50.109");
+    ext_ic_port_ = new QSpinBox(ext_ic_row_widget_);
+    ext_ic_port_->setRange(1024, 65535);
+    ext_ic_port_->setPrefix("UDP :");
+    ext_ic_port_->setValue(5024);
+    auto* find_ic_btn = new QPushButton(L("Знайти LanVid Intercom в LAN", "Find LanVid Intercom on LAN"), ext_ic_row_widget_);
+    find_ic_btn->setProperty("compact", true);
+    r4->addWidget(new QLabel(L("Приймач інтеркому (для QR):", "Intercom Receiver (for QR):"), ext_ic_row_widget_));
+    r4->addWidget(ext_ic_host_, 1);
+    r4->addWidget(ext_ic_port_);
+    r4->addWidget(find_ic_btn);
+    srv_lay->addWidget(ext_ic_row_widget_);
     root->addWidget(srv_card);
 
     // Director Intercom Console
@@ -79,6 +114,17 @@ TallyIntercomPage::TallyIntercomPage(ILanVidBackend& backend, QWidget* parent)
         L("Пульт режисера · Повнодуплексний інтерком (ізольований від ефірного звуку)",
           "Director Console · Full-Duplex Intercom (isolated from program audio)"));
     auto* dir_lay = qobject_cast<QVBoxLayout*>(dir_card->layout());
+
+    dir_external_note_ = new QLabel(
+        L("Режим розділених потоків: голос іде через зовнішній LanVid Intercom (:5024). "
+          "OBS не займає мікрофон/навушники й обслуговує Tally, Remote REC та керування оптикою.",
+          "Split-stream mode: voice is handled by external LanVid Intercom (:5024). "
+          "OBS releases Mic/Headphones and serves Tally, Remote REC, and camera optics only."),
+        dir_card);
+    dir_external_note_->setWordWrap(true);
+    dir_external_note_->setProperty("role", "muted");
+    dir_external_note_->setVisible(false);
+    dir_lay->addWidget(dir_external_note_);
 
     auto* dev_row = new QHBoxLayout();
     mic_combo_ = new QComboBox(dir_card);
@@ -195,6 +241,20 @@ TallyIntercomPage::TallyIntercomPage(ILanVidBackend& backend, QWidget* parent)
     connect(wifi_red_chk_, &QCheckBox::toggled, this, [this]() { saveServerConfig(); });
     connect(wifi_stagger_spin_, qOverload<int>(&QSpinBox::valueChanged), this, [this]() { saveServerConfig(); });
     connect(codec_combo_, &QComboBox::currentIndexChanged, this, [this]() { saveServerConfig(); });
+    connect(voice_mode_combo_, &QComboBox::currentIndexChanged, this, [this]() { saveServerConfig(); });
+    connect(ext_ic_host_, &QLineEdit::editingFinished, this, [this]() { saveServerConfig(); });
+    connect(ext_ic_port_, qOverload<int>(&QSpinBox::valueChanged), this, [this]() { saveServerConfig(); });
+    connect(find_ic_btn, &QPushButton::clicked, this, [this]() {
+        const auto peers = backend_.scan_lan_peers(350);
+        for (const auto& p : peers) {
+            if (p.role == "intercom") {
+                ext_ic_host_->setText(QString::fromStdString(p.ip));
+                ext_ic_port_->setValue(p.port ? p.port : 5024);
+                saveServerConfig();
+                break;
+            }
+        }
+    });
     connect(mic_combo_, &QComboBox::currentIndexChanged, this, [this]() { saveServerConfig(); });
     connect(phones_combo_, &QComboBox::currentIndexChanged, this, [this]() { saveServerConfig(); });
     connect(duck_chk_, &QCheckBox::toggled, this, [this]() { saveServerConfig(); });
@@ -237,6 +297,11 @@ void TallyIntercomPage::loadFromSettings() {
     wifi_red_chk_->setChecked(cfg.wifi_redundancy);
     wifi_stagger_spin_->setValue(int(cfg.wifi_stagger_us));
     codec_combo_->setCurrentIndex(cfg.intercom_use_opus ? 0 : 1);
+    voice_mode_combo_->setCurrentIndex(cfg.enable_voice_intercom ? 0 : 1);
+    ext_ic_host_->setText(QString::fromStdString(cfg.external_intercom_host));
+    ext_ic_port_->setValue(cfg.external_intercom_port ? cfg.external_intercom_port : 5024);
+    ext_ic_row_widget_->setVisible(!cfg.enable_voice_intercom);
+    dir_external_note_->setVisible(!cfg.enable_voice_intercom);
     latch_btn_->setChecked(cfg.latch_mode);
     all_call_btn_->setChecked(cfg.all_call);
     mute_rx_btn_->setChecked(cfg.listen_muted);
@@ -267,10 +332,16 @@ void TallyIntercomPage::saveServerConfig() {
     cfg.wifi_redundancy = wifi_red_chk_->isChecked();
     cfg.wifi_stagger_us = uint32_t(wifi_stagger_spin_->value());
     cfg.intercom_use_opus = codec_combo_->currentData().toInt() != 0;
+    cfg.enable_voice_intercom = voice_mode_combo_->currentData().toInt() != 0;
+    cfg.external_intercom_host = ext_ic_host_->text().trimmed().toStdString();
+    cfg.external_intercom_port = uint16_t(ext_ic_port_->value());
     cfg.mic_device_id = mic_combo_->currentData().toString().toStdString();
     cfg.headphones_device_id = phones_combo_->currentData().toString().toStdString();
     cfg.duck_program_enabled = duck_chk_->isChecked();
+    ext_ic_row_widget_->setVisible(!cfg.enable_voice_intercom);
+    dir_external_note_->setVisible(!cfg.enable_voice_intercom);
     backend_.set_tally_intercom_config(cfg);
+    refresh();
 }
 
 void TallyIntercomPage::pushDirectorState() {
@@ -370,11 +441,44 @@ void TallyIntercomPage::rebuildCameraTable(const std::vector<TallyCameraState>& 
 
 void TallyIntercomPage::refresh() {
     const auto live = backend_.intercom_live_state();
+    const auto tcfg = backend_.settings().tally_intercom;
     server_toggle_btn_->setText(live.server_running ? L("Зупинити сервер", "Stop Server")
                                                     : L("Запустити сервер", "Start Server"));
     server_toggle_btn_->setProperty("btn", live.server_running ? "danger" : "success");
     server_toggle_btn_->style()->unpolish(server_toggle_btn_);
     server_toggle_btn_->style()->polish(server_toggle_btn_);
+
+    if (live.server_running) {
+        server_status_badge_->setText(
+            QString("UDP :%1 · %2")
+                .arg(live.bound_port)
+                .arg(tcfg.enable_voice_intercom
+                         ? L("Активний (Tally + Голос)", "Listening (Tally + Voice)")
+                         : L("Активний (Tally + Оптика · Зовн. інтерком)", "Listening (Tally + Optics · External Intercom)")));
+        set_badge_role(server_status_badge_, "ok");
+    } else if (tcfg.enabled) {
+        server_status_badge_->setText(
+            L("Порт :%1 зайнятий — автоповтор...",
+              "Port :%1 busy — retrying...")
+                .arg(tcfg.bind_port));
+        set_badge_role(server_status_badge_, "pgm");
+    } else {
+        server_status_badge_->setText(L("Зупинено", "Stopped"));
+        set_badge_role(server_status_badge_, "stby");
+    }
+
+    const bool voice_on = tcfg.enable_voice_intercom;
+    ext_ic_row_widget_->setVisible(!voice_on);
+    dir_external_note_->setVisible(!voice_on);
+    mic_combo_->setEnabled(voice_on);
+    phones_combo_->setEnabled(voice_on);
+    ptt_btn_->setEnabled(voice_on);
+    latch_btn_->setEnabled(voice_on);
+    all_call_btn_->setEnabled(voice_on);
+    mute_rx_btn_->setEnabled(voice_on);
+    rx_gain_slider_->setEnabled(voice_on);
+    sidetone_slider_->setEnabled(voice_on);
+    duck_chk_->setEnabled(voice_on);
 
     tx_vu_->setLevelDbfs(live.tx_peak_dbfs);
     rx_vu_->setLevelDbfs(live.rx_peak_dbfs);

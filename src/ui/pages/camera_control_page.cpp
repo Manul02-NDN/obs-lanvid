@@ -185,7 +185,7 @@ CameraControlPage::CameraControlPage(ILanVidBackend& backend, QWidget* parent)
     sync_bitrate_kbps_->setSuffix(" kbps");
 
     sync_delay_ms_ = new QSpinBox(sync_card);
-    sync_delay_ms_->setRange(5, 250);
+    sync_delay_ms_->setRange(5, 500);
     sync_delay_ms_->setSuffix(" ms");
 
     sync_delay_mode_ = new QComboBox(sync_card);
@@ -383,6 +383,20 @@ void CameraControlPage::refresh() {
         if (idx >= 0) cam_selector_->setCurrentIndex(idx);
         loading_ = false;
         if (idx >= 0) loadCameraState(currentCameraId());
+    }
+
+    if (cams.empty()) {
+        const auto ic = backend_.intercom_live_state();
+        const auto tcfg = backend_.settings().tally_intercom;
+        if (!ic.server_running && tcfg.enabled) {
+            sync_badge_->setText(L("Порт :%1 зайнятий (LanVid Intercom?)", "Port :%1 busy (LanVid Intercom?)")
+                                     .arg(tcfg.bind_port));
+            set_badge_role(sync_badge_, "pgm");
+        } else {
+            sync_badge_->setText(L("Немає камер (Tally :%1)", "No cameras (Tally :%1)")
+                                     .arg(ic.bound_port ? ic.bound_port : tcfg.bind_port));
+            set_badge_role(sync_badge_, "stby");
+        }
     }
 }
 

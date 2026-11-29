@@ -1,6 +1,7 @@
 #include "obs/lanvid_source.hpp"
 
 #include <obs-module.h>
+#include <util/platform.h>
 
 #include <QDir>
 #include <algorithm>
@@ -59,10 +60,8 @@ constexpr const char* kPropOsAudio       = "enable_os_audio";
 constexpr const char* kPropGroupTally    = "group_tally";
 constexpr const char* kPropAutoTally     = "auto_tally";
 
-uint64_t steady_now_ns() {
-    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now().time_since_epoch())
-                        .count());
+uint64_t obs_now_ns() {
+    return os_gettime_ns();
 }
 
 struct LanVidSourceData {
@@ -108,7 +107,7 @@ void direct_video_cb(const LV_VideoFrameView* frame, void* user_data) {
     f.width = uint32_t(frame->width);
     f.height = uint32_t(frame->height);
     f.format = (frame->pixel_format == LV_PIXEL_FORMAT_RGBA8888) ? VIDEO_FORMAT_RGBA : VIDEO_FORMAT_BGRA;
-    f.timestamp = steady_now_ns();
+    f.timestamp = obs_now_ns();
     obs_source_output_video(d->source, &f);
 }
 
@@ -121,7 +120,7 @@ void direct_audio_cb(const LV_AudioChunkView* audio, void* user_data) {
     a.samples_per_sec = uint32_t(audio->sample_rate > 0 ? audio->sample_rate : 48000);
     a.speakers = (audio->channels == 1) ? SPEAKERS_MONO : SPEAKERS_STEREO;
     a.format = (audio->audio_format == LV_AUDIO_FORMAT_F32) ? AUDIO_FORMAT_FLOAT : AUDIO_FORMAT_16BIT;
-    a.timestamp = steady_now_ns();
+    a.timestamp = obs_now_ns();
     obs_source_output_audio(d->source, &a);
 }
 
@@ -230,9 +229,12 @@ std::string build_status_line(LanVidSourceData* d, int receive_mode, int slot_in
         if (s.streaming) {
             char buf[256];
             std::snprintf(buf, sizeof(buf),
-                          "● %s (%s) · %dx%d @ %.1f fps · %s · %.1f Mbps · %.1f ms",
+                          "● %s (%s) · %dx%d @ %.1f fps · %s · %.1f Mbps · %.1f ms · Buf %ums (D:%llu H:%llu)",
                           s.label.c_str(), s.sender_ip.c_str(), s.width, s.height,
-                          s.fps, s.codec.c_str(), s.bitrate_mbps, s.latency_ms);
+                          s.fps, s.codec.c_str(), s.bitrate_mbps, s.latency_ms,
+                          unsigned(s.playout_delay_ms),
+                          static_cast<unsigned long long>(s.playout_drops),
+                          static_cast<unsigned long long>(s.playout_holds));
             return buf;
         }
         return "○ " + s.label + " — Standby / Waiting for stream (UDP :" + std::to_string(s.listen_port) + ")";
@@ -428,7 +430,7 @@ void src_update(void* data, obs_data_t* settings) {
             const uint32_t slot = uint32_t(d->slot_index);
             if (!d->pinned_ip.empty()) global_backend().pin_slot(slot, d->pinned_ip);
             global_backend().set_slot_playout(
-                slot, uint32_t(std::clamp(int(obs_data_get_int(settings, kPropPlayoutDelay)), 5, 250)),
+                slot, uint32_t(std::clamp(int(obs_data_get_int(settings, kPropPlayoutDelay)), 5, 500)),
                 obs_data_get_int(settings, kPropPlayoutMode) != 0);
             global_backend().set_slot_audio(slot, d->audio_buffer_ms, 1.0f);
             global_backend().set_slot_concealment(slot, ConcealmentMode(d->conceal_mode));
@@ -452,6 +454,12 @@ void src_update(void* data, obs_data_t* settings) {
 void* src_create(obs_data_t* settings, obs_source_t* source) {
     auto* d = new LanVidSourceData();
     d->source = source;
+    // VideoPlayoutBuffer & AudioJitterBuffer already perform studio playout pacing and jitter
+    // absorption. Disable OBS's redundant second-layer async frame buffering & A/V lockstep so
+    // camera/canvas rate differences (e.g. 60.9 fps camera on 30/60 fps OBS) and brief Wi-Fi
+    // jitter spikes never stall OBS's `last_frame_ts` or hit `MAX_ASYNC_FRAMES` cache wipes!
+    obs_source_set_async_unbuffered(d->source, true);
+    obs_source_set_async_decoupled(d->source, true);
     src_update(d, settings);
 
     // Worker thread: delivers live decoded Multi-Cam frames & 48 kHz stereo audio to OBS,
@@ -461,6 +469,8 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
         std::vector<int16_t> audio_pcm(480 * 2);
         uint64_t last_seq = 0;
         int last_slot = -999;
+        int cached_auto_slot = 0;
+        auto last_auto_scan = std::chrono::steady_clock::now() - std::chrono::seconds(2);
         auto last_live_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
         uint32_t standby_tick = 0;
         auto next_standby = std::chrono::steady_clock::now();
@@ -483,17 +493,34 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                 continue;
             }
 
-            // Resolve slot (Auto picks first actively streaming slot)
+            const auto loop_now = std::chrono::steady_clock::now();
+
+            // Resolve slot (Auto picks first actively streaming slot, refreshed at 2 Hz instead of 500 Hz)
             int active_slot = slot_cfg;
             if (active_slot < 0) {
-                active_slot = 0;
-                const auto cam_slots = global_backend().multicam_slots();
-                for (const auto& s : cam_slots) {
-                    if (s.streaming) {
-                        active_slot = s.index;
-                        break;
+                if ((loop_now - last_auto_scan) >= std::chrono::milliseconds(500)) {
+                    last_auto_scan = loop_now;
+                    const auto cam_slots = global_backend().multicam_slots();
+                    int found = cached_auto_slot;
+                    bool current_still_live = false;
+                    for (const auto& s : cam_slots) {
+                        if (s.index == cached_auto_slot && s.streaming) {
+                            current_still_live = true;
+                            break;
+                        }
                     }
+                    if (!current_still_live) {
+                        found = 0;
+                        for (const auto& s : cam_slots) {
+                            if (s.streaming) {
+                                found = s.index;
+                                break;
+                            }
+                        }
+                    }
+                    cached_auto_slot = found;
                 }
+                active_slot = cached_auto_slot;
             }
             if (active_slot != last_slot) {
                 last_slot = active_slot;
@@ -511,7 +538,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                 f.width = uint32_t(w);
                 f.height = uint32_t(h);
                 f.format = VIDEO_FORMAT_BGRA;
-                f.timestamp = steady_now_ns();
+                f.timestamp = obs_now_ns();
                 obs_source_output_video(d->source, &f);
                 last_live_tp = std::chrono::steady_clock::now();
                 cleared_on_loss = false;
@@ -528,14 +555,15 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                     a.samples_per_sec = 48000;
                     a.speakers = SPEAKERS_STEREO;
                     a.format = AUDIO_FORMAT_16BIT;
-                    a.timestamp = steady_now_ns();
+                    a.timestamp = obs_now_ns();
                     obs_source_output_audio(d->source, &a);
                 }
             }
 
             // Handle signal-loss fallback (Standby card or Clear alpha) after 1.5 s without live frames
             const auto now = std::chrono::steady_clock::now();
-            if (!got_frame && (now - last_live_tp) > std::chrono::milliseconds(1500)) {
+            const bool recently_live = (now - last_live_tp) <= std::chrono::milliseconds(1500);
+            if (!got_frame && !recently_live) {
                 if (loss_mode == 2) {
                     if (!cleared_on_loss) {
                         obs_source_output_video(d->source, nullptr);
@@ -550,13 +578,16 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                     f.width = uint32_t(kW);
                     f.height = uint32_t(kH);
                     f.format = VIDEO_FORMAT_BGRA;
-                    f.timestamp = steady_now_ns();
+                    f.timestamp = obs_now_ns();
                     obs_source_output_video(d->source, &f);
                     next_standby = now + std::chrono::milliseconds(100);
                 }
             }
 
-            std::this_thread::sleep_for(std::chrono::milliseconds(got_frame ? 2 : 5));
+            // Tight 1 ms cadence while streaming for <1 ms handoff jitter from VideoPlayoutBuffer
+            // (cost is near-zero since unchanged polls do zero allocations and zero global locks);
+            // relax to 8 ms while in standby.
+            std::this_thread::sleep_for(std::chrono::milliseconds(recently_live ? 1 : 8));
         }
     });
     return d;
@@ -626,7 +657,7 @@ obs_properties_t* src_get_properties(void* data) {
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(pmode, obs_module_text("LanVid.Source.PlayoutMode.Fixed"), 1);
     obs_property_list_add_int(pmode, obs_module_text("LanVid.Source.PlayoutMode.Adaptive"), 0);
-    obs_properties_add_int_slider(vid_grp, kPropPlayoutDelay, obs_module_text("LanVid.Source.PlayoutDelayMs"), 5, 250, 1);
+    obs_properties_add_int_slider(vid_grp, kPropPlayoutDelay, obs_module_text("LanVid.Source.PlayoutDelayMs"), 5, 500, 1);
 
     obs_property_t* pfmt = obs_properties_add_list(
         vid_grp, kPropPixelFormat, obs_module_text("LanVid.Source.PixelFormat"),

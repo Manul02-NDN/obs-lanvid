@@ -52,8 +52,22 @@ SenderChannelEditor::SenderChannelEditor(ILanVidBackend& backend, bool is_previe
     lan_peer_combo_->setMinimumContentsLength(8);
     auto* apply_peer_btn = new QPushButton(L("Обрати", "Pick"), dst_card);
     apply_peer_btn->setProperty("compact", true);
+    auto* add_fanout_btn = new QPushButton("+ Fan-Out", dst_card);
+    add_fanout_btn->setProperty("compact", true);
     peer_row->addWidget(lan_peer_combo_, 1);
     peer_row->addWidget(apply_peer_btn);
+    peer_row->addWidget(add_fanout_btn);
+
+    auto* extra_row = new QHBoxLayout();
+    extra_dsts_edit_ = new QLineEdit(dst_card);
+    extra_dsts_edit_->setPlaceholderText("192.168.50.109:5008, 239.255.42.1:5006");
+    extra_dsts_edit_->setToolTip(
+        L("Одночасна передача на кілька приймачів без повторного кодування (ip:port через кому або multicast 239.x.x.x)",
+          "Zero-re-encode simultaneous UDP fan-out to additional receivers (comma-separated ip:port or multicast 239.x.x.x)"));
+    auto* apply_extra_btn = new QPushButton(L("Заст.", "Apply"), dst_card);
+    apply_extra_btn->setProperty("compact", true);
+    extra_row->addWidget(extra_dsts_edit_, 1);
+    extra_row->addWidget(apply_extra_btn);
 
     primary_nic_ = new QComboBox(dst_card);
     primary_nic_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
@@ -65,6 +79,7 @@ SenderChannelEditor::SenderChannelEditor(ILanVidBackend& backend, bool is_previe
     dst_form->addRow(L("IP одержувача:", "Destination IP:"), dest_ip_);
     dst_form->addRow(L("UDP-порт:", "Destination Port:"), dest_port_);
     dst_form->addRow(L("Швидкий вибір з LAN:", "Pick from LAN:"), peer_row);
+    dst_form->addRow(L("Дод. приймачі (Fan-Out):", "Extra Receivers (Fan-Out):"), extra_row);
     dst_form->addRow(L("Основний NIC:", "Primary NIC:"), primary_nic_);
     dst_form->addRow(L("Резервний NIC (1+1):", "Secondary NIC (1+1):"), secondary_nic_);
     qobject_cast<QVBoxLayout*>(dst_card->layout())->addLayout(dst_form);
@@ -256,6 +271,25 @@ SenderChannelEditor::SenderChannelEditor(ILanVidBackend& backend, bool is_previe
             dest_port_->setValue(parts[1].toInt());
         }
     });
+    auto push_extra_dsts = [this]() {
+        std::vector<std::string> targets;
+        const auto parts = extra_dsts_edit_->text().split(',', Qt::SkipEmptyParts);
+        for (const auto& p : parts) {
+            const QString t = p.trimmed();
+            if (!t.isEmpty()) targets.push_back(t.toStdString());
+        }
+        backend_.set_sender_extra_destinations(is_preview_, targets);
+    };
+    connect(add_fanout_btn, &QPushButton::clicked, this, [this, push_extra_dsts]() {
+        const QString data = lan_peer_combo_->currentData().toString().trimmed();
+        if (data.isEmpty()) return;
+        const QString cur = extra_dsts_edit_->text().trimmed();
+        if (!cur.contains(data)) {
+            extra_dsts_edit_->setText(cur.isEmpty() ? data : (cur + ", " + data));
+        }
+        push_extra_dsts();
+    });
+    connect(apply_extra_btn, &QPushButton::clicked, this, push_extra_dsts);
     connect(codec_combo_, &QComboBox::currentIndexChanged, this, [this]() { updateCodecVisibility(); });
     connect(match_obs_chk_, &QCheckBox::toggled, this, [this](bool match) {
         width_spin_->setEnabled(!match);
@@ -282,9 +316,13 @@ void SenderChannelEditor::loadFromSettings() {
 
     dest_ip_->setText(QString::fromStdString(c.dest_ip));
     dest_port_->setValue(c.dest_port);
+    QStringList extras;
+    for (const auto& e : c.extra_destinations) extras << QString::fromStdString(e);
+    extra_dsts_edit_->setText(extras.join(", "));
 
     lan_peer_combo_->clear();
     for (const auto& p : backend_.last_discovered_peers()) {
+        if (p.role == "intercom") continue;
         lan_peer_combo_->addItem(
             QString("%1 (%2:%3)").arg(QString::fromStdString(p.name))
                 .arg(QString::fromStdString(p.ip)).arg(p.port),
@@ -355,6 +393,10 @@ SenderChannelConfig SenderChannelEditor::gatherConfig() const {
     c.enabled = backend_.is_sender_running(is_preview_);
     c.dest_ip = dest_ip_->text().trimmed().toStdString();
     c.dest_port = uint16_t(dest_port_->value());
+    for (const auto& part : extra_dsts_edit_->text().split(',', Qt::SkipEmptyParts)) {
+        const QString t = part.trimmed();
+        if (!t.isEmpty()) c.extra_destinations.push_back(t.toStdString());
+    }
     c.primary_nic_ip = primary_nic_->currentData().toString().toStdString();
     c.secondary_nic_ip = secondary_nic_->currentData().toString().toStdString();
     c.match_obs_video = match_obs_chk_->isChecked();

@@ -237,6 +237,9 @@ struct MultiCamSlotState {
     std::string assigned_cam_tag;
     std::array<uint8_t, 4> badge_rgba{56, 139, 253, 255};
     bool config_synced = false;
+
+    // Optional zero-transcode raw UDP relay targets ("ip:port, ip2:port2")
+    std::string relay_targets;
 };
 
 // ---- Section 3: Remote Camera Control & Bidirectional Video Config Sync ----
@@ -277,6 +280,7 @@ struct SenderChannelConfig {
     bool enabled = false;
     std::string dest_ip = "127.0.0.1";
     uint16_t dest_port = 5000;
+    std::vector<std::string> extra_destinations;  // Multi-target zero-re-encode UDP fan-out ("ip:port")
     std::string primary_nic_ip = "0.0.0.0";
     std::string secondary_nic_ip;
     bool match_obs_video = true;
@@ -331,6 +335,13 @@ struct TallyIntercomConfig {
     float sidetone_gain = 0.15f;  // 0.0 .. 1.0
     bool duck_program_enabled = true;
     bool intercom_use_opus = true;  // true=Opus 48kHz mono, false=PCM16
+
+    // Split Tally vs Intercom voice routing:
+    // When false, OBS serves Tally + Camera Control + ConfigSync ONLY without seizing Mic/Headphones
+    // audio devices, allowing standalone LanVid Intercom (:5024) to handle voice cleanly.
+    bool enable_voice_intercom = true;
+    std::string external_intercom_host;
+    uint16_t external_intercom_port = 5024;
 };
 
 struct TallyCameraState {
@@ -497,6 +508,9 @@ public:
     virtual void set_preview_slot(int slot) = 0;
     virtual void force_slot_idr(uint32_t slot) = 0;
     virtual bool save_slot_screenshot(uint32_t slot, const std::string& path) = 0;
+    virtual uint16_t multicam_bound_port() const { return settings().multicam.base_port; }
+    virtual void set_slot_relay(uint32_t /*slot*/, const std::string& /*targets_csv*/) {}
+    virtual std::string slot_relay(uint32_t /*slot*/) const { return {}; }
 
     // Remote Camera Control & Bidirectional Video Config Sync
     virtual CameraControlState camera_control_state(uint32_t camera_id) const = 0;
@@ -512,6 +526,8 @@ public:
     virtual void update_sender_live(bool is_preview, int quality, uint32_t bitrate_kbps,
                                     int fec_group_size, bool aimd_enabled, int q_min, int q_max) = 0;
     virtual void force_sender_keyframe(bool is_preview) = 0;
+    virtual void set_sender_extra_destinations(bool /*is_preview*/,
+                                               const std::vector<std::string>& /*targets*/) {}
 
     // Tally & Full-Duplex Intercom
     virtual bool start_tally_intercom(const TallyIntercomConfig& cfg) = 0;

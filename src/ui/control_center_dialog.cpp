@@ -61,7 +61,7 @@ void ControlCenterDialog::buildUi() {
 
     auto* brand = new QLabel("● LanVid", header);
     brand->setStyleSheet("font-size: 16px; font-weight: 800; color: #3b82f6;");
-    auto* proto_badge = make_badge("v3.0.0 · LVSP v1", "info", header);
+    auto* proto_badge = make_badge(QString("v%1 · LVSP v1").arg(OBS_LANVID_VERSION), "info", header);
     hub_status_badge_ = make_badge("ACTIVE", "ok", header);
 
     preset_combo_ = new QComboBox(header);
@@ -290,7 +290,7 @@ void ControlCenterDialog::refreshAll() {
     const auto ic = backend_.intercom_live_state();
 
     hub_status_badge_->setText(hub_on ? QString("HUB :%1 (%2/%3)")
-                                            .arg(s.multicam.base_port).arg(online).arg(s.multicam.max_slots)
+                                            .arg(backend_.multicam_bound_port()).arg(online).arg(s.multicam.max_slots)
                                       : L("HUB ЗУПИНЕНО", "HUB STOPPED"));
     set_badge_role(hub_status_badge_, hub_on ? "ok" : "stby");
 
@@ -325,15 +325,22 @@ void ControlCenterDialog::refreshAll() {
     }
     if (active_n > 0) avg_p50 /= double(active_n);
 
+    const QString tally_status =
+        ic.server_running
+            ? QString(":%1 (ON)").arg(ic.bound_port)
+            : (s.tally_intercom.enabled
+                   ? QString(":%1 (%2)").arg(s.tally_intercom.bind_port).arg(L("ПОРТ ЗАЙНЯТИЙ!", "PORT BUSY!"))
+                   : QString(":%1 (OFF)").arg(s.tally_intercom.bind_port));
+
     footer_lbl_->setText(
-        QString("LanVid v3.0.0 · %1 :%2 (%3 %4) · TX: %5 · Tally :%6 (%7) · ISO: %8 · Σ %9 Mbps · P50: %10 ms")
+        QString("LanVid v%1 · %2 :%3 (%4 %5) · TX: %6 · Tally %7 · ISO: %8 · Σ %9 Mbps · P50: %10 ms")
+            .arg(OBS_LANVID_VERSION)
             .arg(L("Хаб", "Hub"))
-            .arg(s.multicam.base_port)
+            .arg(backend_.multicam_bound_port())
             .arg(online)
             .arg(L("кам.", "cams"))
             .arg(tx_on ? "LIVE" : "OFF")
-            .arg(ic.bound_port)
-            .arg(ic.server_running ? "ON" : "OFF")
+            .arg(tally_status)
             .arg(iso.recording_any ? QString::fromStdString(iso.session_timecode) : "IDLE")
             .arg(sum_mbps, 0, 'f', 1)
             .arg(avg_p50, 0, 'f', 1));

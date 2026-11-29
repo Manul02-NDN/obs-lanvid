@@ -19,6 +19,11 @@ QJsonObject serialize_sender(const SenderChannelConfig& c) {
     o["enabled"] = c.enabled;
     o["dest_ip"] = QString::fromStdString(c.dest_ip);
     o["dest_port"] = int(c.dest_port);
+    QJsonArray extra_arr;
+    for (const auto& ep : c.extra_destinations) {
+        if (!ep.empty()) extra_arr.append(QString::fromStdString(ep));
+    }
+    o["extra_destinations"] = extra_arr;
     o["primary_nic_ip"] = QString::fromStdString(c.primary_nic_ip);
     o["secondary_nic_ip"] = QString::fromStdString(c.secondary_nic_ip);
     o["match_obs_video"] = c.match_obs_video;
@@ -53,6 +58,13 @@ void deserialize_sender(const QJsonObject& o, SenderChannelConfig& c) {
     c.enabled = o.value("enabled").toBool(c.enabled);
     c.dest_ip = o.value("dest_ip").toString(QString::fromStdString(c.dest_ip)).toStdString();
     c.dest_port = uint16_t(std::clamp(o.value("dest_port").toInt(c.dest_port), 1, 65535));
+    c.extra_destinations.clear();
+    if (o.value("extra_destinations").isArray()) {
+        for (const auto& v : o.value("extra_destinations").toArray()) {
+            const std::string ep = v.toString().trimmed().toStdString();
+            if (!ep.empty()) c.extra_destinations.push_back(ep);
+        }
+    }
     c.primary_nic_ip = o.value("primary_nic_ip").toString(QString::fromStdString(c.primary_nic_ip)).toStdString();
     c.secondary_nic_ip = o.value("secondary_nic_ip").toString(QString::fromStdString(c.secondary_nic_ip)).toStdString();
     c.match_obs_video = o.value("match_obs_video").toBool(c.match_obs_video);
@@ -98,7 +110,7 @@ std::string default_config_file_path() {
 PluginSettings default_plugin_settings() {
     PluginSettings s;
     s.network.primary_nic_ip = "0.0.0.0";
-    s.network.device_name = "OBS Studio — LanVid";
+    s.network.device_name = "OBS Studio - LanVid";
     s.network.enable_udp_discovery = true;
     s.network.discovery_port_video = 5023;
     s.network.discovery_port_legacy = 5099;
@@ -258,6 +270,9 @@ bool save_settings_to_file(const std::string& path, const PluginSettings& s) {
     ti["sidetone_gain"] = double(s.tally_intercom.sidetone_gain);
     ti["duck_program_enabled"] = s.tally_intercom.duck_program_enabled;
     ti["intercom_use_opus"] = s.tally_intercom.intercom_use_opus;
+    ti["enable_voice_intercom"] = s.tally_intercom.enable_voice_intercom;
+    ti["external_intercom_host"] = QString::fromStdString(s.tally_intercom.external_intercom_host);
+    ti["external_intercom_port"] = int(s.tally_intercom.external_intercom_port);
     root["tally_intercom"] = ti;
 
     QJsonObject iso;
@@ -313,7 +328,7 @@ bool load_settings_from_file(const std::string& path, PluginSettings& out) {
         out.multicam.port_mode = MultiCamPortMode(std::clamp(mc.value("port_mode").toInt(0), 0, 1));
         out.multicam.max_slots = uint32_t(std::clamp(mc.value("max_slots").toInt(8), 1, 16));
         out.multicam.auto_assign = mc.value("auto_assign").toBool(true);
-        out.multicam.default_playout_delay_ms = uint32_t(std::clamp(mc.value("default_playout_delay_ms").toInt(33), 5, 250));
+        out.multicam.default_playout_delay_ms = uint32_t(std::clamp(mc.value("default_playout_delay_ms").toInt(33), 5, 500));
         out.multicam.default_playout_fixed = mc.value("default_playout_fixed").toBool(true);
         out.multicam.default_audio_target_ms = std::clamp(mc.value("default_audio_target_ms").toDouble(12.0), 5.0, 60.0);
         out.multicam.default_conceal_mode = ConcealmentMode(std::clamp(mc.value("default_conceal_mode").toInt(1), 0, 1));
@@ -340,6 +355,10 @@ bool load_settings_from_file(const std::string& path, PluginSettings& out) {
         out.tally_intercom.sidetone_gain = float(std::clamp(ti.value("sidetone_gain").toDouble(0.15), 0.0, 1.0));
         out.tally_intercom.duck_program_enabled = ti.value("duck_program_enabled").toBool(true);
         out.tally_intercom.intercom_use_opus = ti.value("intercom_use_opus").toBool(true);
+        out.tally_intercom.enable_voice_intercom = ti.value("enable_voice_intercom").toBool(true);
+        out.tally_intercom.external_intercom_host = ti.value("external_intercom_host").toString("").toStdString();
+        out.tally_intercom.external_intercom_port =
+            uint16_t(std::clamp(ti.value("external_intercom_port").toInt(5024), 1, 65535));
     }
 
     const QJsonObject iso = root.value("iso").toObject();

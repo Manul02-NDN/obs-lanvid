@@ -38,6 +38,7 @@ private:
     QLabel* live_badge_ = nullptr;
     QLineEdit* dest_ip_ = nullptr;
     QSpinBox* dest_port_ = nullptr;
+    QLineEdit* extra_dsts_edit_ = nullptr;
     QComboBox* lan_peer_combo_ = nullptr;
     QComboBox* primary_nic_ = nullptr;
     QComboBox* secondary_nic_ = nullptr;

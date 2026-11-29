@@ -4,6 +4,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPushButton>
 #include <QSlider>
 #include <QSpinBox>
@@ -33,11 +34,17 @@ private:
 
     QPushButton* server_toggle_btn_ = nullptr;
     QSpinBox* port_spin_ = nullptr;
+    QLabel* server_status_badge_ = nullptr;
     QCheckBox* auto_obs_tally_chk_ = nullptr;
     QCheckBox* high_bright_chk_ = nullptr;
     QCheckBox* wifi_red_chk_ = nullptr;
     QSpinBox* wifi_stagger_spin_ = nullptr;
     QComboBox* codec_combo_ = nullptr;
+    QComboBox* voice_mode_combo_ = nullptr;
+    QWidget* ext_ic_row_widget_ = nullptr;
+    QLineEdit* ext_ic_host_ = nullptr;
+    QSpinBox* ext_ic_port_ = nullptr;
+    QLabel* dir_external_note_ = nullptr;
 
     QComboBox* mic_combo_ = nullptr;
     QComboBox* phones_combo_ = nullptr;
