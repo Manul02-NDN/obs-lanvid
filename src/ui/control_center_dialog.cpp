@@ -1,5 +1,6 @@
 #include "ui/control_center_dialog.hpp"
 
+#include <algorithm>
 #include <QApplication>
 #include <QClipboard>
 #include <QFrame>

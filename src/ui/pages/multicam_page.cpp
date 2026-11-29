@@ -1,5 +1,6 @@
 #include "ui/pages/multicam_page.hpp"
 
+#include <algorithm>
 #include <QDir>
 #include <QFileDialog>
 #include <QFormLayout>
