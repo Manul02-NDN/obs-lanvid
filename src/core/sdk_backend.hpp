@@ -5,6 +5,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 
 #include "core/intercom_audio_io.hpp"
@@ -122,9 +123,10 @@ private:
     void append_log_locked(const std::string& msg);
     std::string preferred_lan_ip_locked() const;
     void update_telemetry_histories_locked();
-    bool apply_camera_playout_locked(uint32_t camera_id, uint32_t delay_ms, bool fixed_mode);
+    bool apply_camera_playout_locked(uint32_t camera_id, uint32_t delay_ms, bool fixed_mode, uint64_t config_rev);
 
     mutable std::mutex mu_;
+    mutable std::shared_mutex mc_life_mu_;
     PluginSettings settings_;
     std::string config_path_;
 
@@ -148,9 +150,14 @@ private:
 
     LanAdvertiser advertiser_;
 
+    struct PendingCamPlayout {
+        uint32_t delay_ms = 33;
+        bool fixed_mode = true;
+        uint64_t config_rev = 0;
+    };
     std::map<uint32_t, CameraControlState> cam_controls_;
     std::map<uint32_t, VideoConfigSyncState> cam_configs_;
-    std::map<uint32_t, std::pair<uint32_t, bool>> pending_cam_playout_;
+    std::map<uint32_t, PendingCamPlayout> pending_cam_playout_;
     std::map<uint32_t, std::pair<uint32_t, bool>> slot_playout_override_;
     std::map<uint32_t, bool> cam_manual_override_;
     std::map<uint32_t, bool> cam_high_bright_;

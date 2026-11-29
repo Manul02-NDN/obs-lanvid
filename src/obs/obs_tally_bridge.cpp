@@ -109,7 +109,7 @@ void sync_obs_tally_now(bool only_if_changed = false) {
         }
     }
 
-    if (!pgm_slots.empty()) backend.set_program_slot(*pgm_slots.begin());
+    backend.set_program_slot(!pgm_slots.empty() ? *pgm_slots.begin() : -1);
     backend.set_preview_slot(!pvw_slots.empty() ? *pvw_slots.begin() : -1);
 
     std::map<uint32_t, TallyCameraState> existing_by_id;
@@ -120,8 +120,12 @@ void sync_obs_tally_now(bool only_if_changed = false) {
     for (const auto& s : cam_slots) {
         if (s.camera_id == 0) continue;
         TallyState ts = TallyState::Standby;
-        if (pgm_slots.count(s.index) > 0) ts = TallyState::Program;
-        else if (pvw_slots.count(s.index) > 0) ts = TallyState::Preview;
+        // Only send red Program / green Preview tally when this slot is actively streaming video
+        // (avoids lighting up red ON AIR on intercom-only or stopped cameras).
+        if (s.streaming) {
+            if (pgm_slots.count(s.index) > 0) ts = TallyState::Program;
+            else if (pvw_slots.count(s.index) > 0) ts = TallyState::Preview;
+        }
 
         bool rec_trigger = false;
         bool manual_override = false;

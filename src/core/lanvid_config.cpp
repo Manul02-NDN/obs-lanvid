@@ -152,7 +152,7 @@ PluginSettings default_plugin_settings() {
     s.tally_intercom.bind_port = 5022;
     s.tally_intercom.auto_sync_obs_tally = true;
     s.tally_intercom.rx_gain = 1.0f;
-    s.tally_intercom.sidetone_gain = 0.15f;
+    s.tally_intercom.sidetone_gain = 0.0f;
     s.tally_intercom.duck_program_enabled = true;
     s.tally_intercom.intercom_use_opus = true;
 

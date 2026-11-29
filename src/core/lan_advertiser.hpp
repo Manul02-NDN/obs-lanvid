@@ -20,12 +20,13 @@ public:
     bool start(uint16_t video_stream_port, const std::string& device_name,
                uint16_t video_discovery_port, uint16_t legacy_discovery_port,
                const std::string& bind_ip, bool enable_mdns, const std::string& simd_info,
-               uint16_t tally_port = 5022);
+               uint16_t tally_port = 5022, const std::string& advertise_ip = "");
     void stop();
     bool is_running() const { return running_.load(std::memory_order_acquire); }
 
 private:
-    void start_mdns(uint16_t video_stream_port, uint16_t tally_port, const std::string& device_name);
+    void start_mdns(uint16_t video_stream_port, uint16_t tally_port, const std::string& device_name,
+                    const std::string& advertise_ip);
     void stop_mdns();
 
     std::atomic<bool> stop_{false};
