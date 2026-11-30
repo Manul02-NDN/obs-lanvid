@@ -102,7 +102,7 @@ if(APPLE)
     "-framework CoreFoundation"
   )
 elseif(WIN32)
-  target_link_libraries(lanvid_obs_ui PUBLIC ws2_32 ole32 avrt mmdevapi uuid)
+  target_link_libraries(lanvid_obs_ui PUBLIC ws2_32 ole32 avrt mmdevapi uuid winmm)
 elseif(UNIX)
   target_link_libraries(lanvid_obs_ui PUBLIC ${CMAKE_DL_LIBS})
 endif()

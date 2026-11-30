@@ -15,6 +15,17 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <timeapi.h>  // timeBeginPeriod (winmm, linked in CMakeLists.txt)
+#endif
+
 #ifdef OBS_LANVID_HAS_SDK
 #include <lanvid/lanvid_sdk.h>
 #endif
@@ -523,6 +534,15 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
     // Worker thread: delivers live decoded Multi-Cam frames & 48 kHz stereo audio to OBS,
     // or renders the Standby card / clears frame on signal loss.
     d->worker_thread = std::thread([d]() {
+#if defined(_WIN32)
+        // The loop below sleeps 1 ms between playout polls while live. Without a 1 ms timer
+        // resolution Windows rounds that up to ~15.6 ms, so 60 fps frames left in uneven bursts.
+        // Per-process since Windows 10 2004; released when the source thread ends.
+        struct TimerResolution {
+            TimerResolution() { timeBeginPeriod(1); }
+            ~TimerResolution() { timeEndPeriod(1); }
+        } timer_resolution;
+#endif
         std::vector<uint8_t> frame_buf;
         std::vector<int16_t> audio_pcm(480 * 2);
         uint64_t last_seq = 0;
