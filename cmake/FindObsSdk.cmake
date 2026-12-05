@@ -7,6 +7,7 @@
 set(OBS_APP_PATH "/Applications/OBS.app" CACHE PATH "Path to OBS.app on macOS for local plugin builds")
 set(OBS_STUDIO_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.deps/obs-studio-src" CACHE PATH "Path to OBS Studio source headers")
 set(OBS_WIN_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.deps/obs-win-libs" CACHE PATH "Path to generated Windows libobs/obs-frontend-api .lib files")
+set(OBS_SDK_DIR "" CACHE PATH "Path to flattened Windows OBS SDK directory containing include/ and lib/")
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.deps/qt6")
   list(PREPEND CMAKE_PREFIX_PATH "${CMAKE_CURRENT_SOURCE_DIR}/.deps/qt6")
@@ -55,6 +56,23 @@ if(NOT TARGET OBS::libobs)
     )
 
     message(STATUS "obs-lanvid: using local OBS.app frameworks (${OBS_APP_PATH}) + headers (${OBS_STUDIO_SRC_DIR})")
+  elseif(WIN32 AND OBS_SDK_DIR
+         AND EXISTS "${OBS_SDK_DIR}/include/obs-module.h"
+         AND EXISTS "${OBS_SDK_DIR}/lib/obs.lib"
+         AND EXISTS "${OBS_SDK_DIR}/lib/obs-frontend-api.lib")
+    add_library(OBS::libobs UNKNOWN IMPORTED)
+    set_target_properties(OBS::libobs PROPERTIES
+      IMPORTED_LOCATION "${OBS_SDK_DIR}/lib/obs.lib"
+      INTERFACE_INCLUDE_DIRECTORIES "${OBS_SDK_DIR}/include"
+    )
+
+    add_library(OBS::obs-frontend-api UNKNOWN IMPORTED)
+    set_target_properties(OBS::obs-frontend-api PROPERTIES
+      IMPORTED_LOCATION "${OBS_SDK_DIR}/lib/obs-frontend-api.lib"
+      INTERFACE_INCLUDE_DIRECTORIES "${OBS_SDK_DIR}/include"
+    )
+
+    message(STATUS "obs-lanvid: using Windows OBS SDK (${OBS_SDK_DIR})")
   elseif(WIN32 AND EXISTS "${OBS_WIN_LIB_DIR}/obs.lib"
          AND EXISTS "${OBS_WIN_LIB_DIR}/obs-frontend-api.lib"
          AND EXISTS "${OBS_STUDIO_SRC_DIR}/libobs/obs-module.h")

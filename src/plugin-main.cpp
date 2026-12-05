@@ -23,6 +23,7 @@
 #include "obs/lanvid_filter.hpp"
 #include "obs/lanvid_output.hpp"
 #include "obs/lanvid_source.hpp"
+#include "obs/lanvid_ullc_source.hpp"
 #include "obs/obs_tally_bridge.hpp"
 #include "ui/control_center_dialog.hpp"
 #include "ui/dock/live_dock_widget.hpp"
@@ -161,6 +162,7 @@ MODULE_EXPORT bool obs_module_load(void) {
 
     obs_lanvid::obs_integration::set_open_control_center_callback(open_control_center_ui);
     obs_lanvid::obs_integration::register_lanvid_source();
+    obs_lanvid::obs_integration::register_lanvid_ullc_source();
     obs_lanvid::obs_integration::register_lanvid_filter();
 
     // Tools menu item -> LanVid Control Center

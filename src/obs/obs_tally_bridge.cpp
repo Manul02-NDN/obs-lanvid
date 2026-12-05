@@ -12,6 +12,7 @@
 #include <set>
 
 #include "core/lanvid_backend.hpp"
+#include "obs/lanvid_ullc_source.hpp"
 
 namespace obs_lanvid::obs_integration {
 
@@ -24,6 +25,7 @@ QPointer<QTimer> g_tally_sync_timer;
 
 struct CollectContext {
     std::set<int>* out_slots = nullptr;
+    std::set<obs_source_t*>* out_ullc_sources = nullptr;
     std::set<obs_scene_t*>* visited = nullptr;
     int auto_slot_index = 0;
 };
@@ -50,7 +52,12 @@ bool collect_scene_item_cb(obs_scene_t*, obs_sceneitem_t* item, void* param) {
     }
 
     const char* id = obs_source_get_id(src);
+    if (id && std::strcmp(id, "lanvid_ullc_source") == 0) {
+        if (ctx->out_ullc_sources) ctx->out_ullc_sources->insert(src);
+        return true;
+    }
     if (id && std::strcmp(id, "lanvid_source") == 0) {
+        if (!ctx->out_slots) return true;
         obs_data_t* st = obs_source_get_settings(src);
         if (st) {
             if (obs_data_get_bool(st, "auto_tally") && obs_data_get_int(st, "receive_mode") == 0) {
@@ -71,21 +78,18 @@ void collect_lanvid_slots_in_scene_impl(obs_scene_t* scene, CollectContext& ctx)
     obs_scene_enum_items(scene, collect_scene_item_cb, &ctx);
 }
 
-void collect_lanvid_slots_in_scene(obs_source_t* scene_src, std::set<int>& out_slots, int auto_slot_index) {
+void collect_lanvid_slots_in_scene(obs_source_t* scene_src, std::set<int>& out_slots,
+                                   std::set<obs_source_t*>& out_ullc_sources, int auto_slot_index) {
     if (!scene_src) return;
     obs_scene_t* scene = obs_scene_from_source(scene_src);
     if (!scene) return;
     std::set<obs_scene_t*> visited;
-    CollectContext ctx{&out_slots, &visited, auto_slot_index};
+    CollectContext ctx{&out_slots, &out_ullc_sources, &visited, auto_slot_index};
     collect_lanvid_slots_in_scene_impl(scene, ctx);
 }
 
 void sync_obs_tally_now(bool only_if_changed = false) {
     auto& backend = global_backend();
-    const auto cfg = backend.settings().tally_intercom;
-    if (!cfg.enabled || !cfg.auto_sync_obs_tally) return;
-    if (!backend.intercom_live_state().server_running) return;
-
     const auto cam_slots = backend.multicam_slots();
     int first_streaming_slot = 0;
     for (const auto& s : cam_slots) {
@@ -97,17 +101,27 @@ void sync_obs_tally_now(bool only_if_changed = false) {
 
     std::set<int> pgm_slots;
     std::set<int> pvw_slots;
+    std::set<obs_source_t*> pgm_ullc;
+    std::set<obs_source_t*> pvw_ullc;
 
     if (obs_source_t* pgm = obs_frontend_get_current_scene()) {
-        collect_lanvid_slots_in_scene(pgm, pgm_slots, first_streaming_slot);
+        collect_lanvid_slots_in_scene(pgm, pgm_slots, pgm_ullc, first_streaming_slot);
         obs_source_release(pgm);
     }
     if (obs_frontend_preview_program_mode_active()) {
         if (obs_source_t* pvw = obs_frontend_get_current_preview_scene()) {
-            collect_lanvid_slots_in_scene(pvw, pvw_slots, first_streaming_slot);
+            collect_lanvid_slots_in_scene(pvw, pvw_slots, pvw_ullc, first_streaming_slot);
             obs_source_release(pvw);
         }
     }
+
+    // Always synchronize ULLC zero-copy D3D11 sources directly with Local\LanVidTdmaTable + QoS2 CS6 C(t),
+    // independent of the legacy :5008 Intercom server.
+    sync_ullc_sources_tally(pgm_ullc, pvw_ullc);
+
+    const auto cfg = backend.settings().tally_intercom;
+    if (!cfg.enabled || !cfg.auto_sync_obs_tally) return;
+    if (!backend.intercom_live_state().server_running) return;
 
     backend.set_program_slot(!pgm_slots.empty() ? *pgm_slots.begin() : -1);
     backend.set_preview_slot(!pvw_slots.empty() ? *pvw_slots.begin() : -1);

@@ -17,7 +17,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(OBS_LANVID_BUILD_PLUGIN   "Build OBS Studio plugin module (obs-lanvid)" ON)
 option(OBS_LANVID_BUILD_PREVIEW  "Build standalone Qt6 UI preview app (no OBS runtime required)" ON)
 option(OBS_LANVID_ENABLE_SDK     "Link live LanVidSDK v3.1.0 backend" ON)
+option(OBS_LANVID_ENABLE_ULLC    "Link ULLC v12.2 Zero-Copy D3D11 GPU receiver on Windows" ON)
 option(OBS_LANVID_BUILD_TESTS    "Build live UDP loopback & integration tests" ON)
+set(ULLC_CODEC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../ullc-codec" CACHE PATH "Path to ullc-codec repository")
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(FindObsSdk)
@@ -130,6 +132,8 @@ if(OBS_LANVID_BUILD_PLUGIN)
     src/plugin-main.cpp
     src/obs/lanvid_source.hpp
     src/obs/lanvid_source.cpp
+    src/obs/lanvid_ullc_source.hpp
+    src/obs/lanvid_ullc_source.cpp
     src/obs/lanvid_output.hpp
     src/obs/lanvid_output.cpp
     src/obs/lanvid_filter.hpp
@@ -145,6 +149,18 @@ if(OBS_LANVID_BUILD_PLUGIN)
       OBS::libobs
       OBS::obs-frontend-api
   )
+
+  if(WIN32 AND OBS_LANVID_ENABLE_ULLC)
+    if(NOT TARGET ullc_d3d11_receiver AND EXISTS "${ULLC_CODEC_DIR}/CMakeLists.txt")
+      set(ULLC_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+      add_subdirectory("${ULLC_CODEC_DIR}" "${CMAKE_BINARY_DIR}/_ullc_codec" EXCLUDE_FROM_ALL)
+    endif()
+    if(TARGET ullc_d3d11_receiver)
+      target_link_libraries(obs-lanvid PRIVATE ullc_d3d11_receiver)
+      target_compile_definitions(obs-lanvid PRIVATE OBS_LANVID_HAS_ULLC_D3D11=1)
+      message(STATUS "obs-lanvid: enabled ULLC v12.2 Zero-Copy D3D11 GPU source (ullc_d3d11_receiver)")
+    endif()
+  endif()
 
   if(MSVC)
     target_compile_options(obs-lanvid PRIVATE /W4 /utf-8 /permissive-)
