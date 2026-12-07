@@ -12,6 +12,7 @@
 #include <set>
 
 #include "core/lanvid_backend.hpp"
+#include "obs/lanvid_source.hpp"
 #include "obs/lanvid_ullc_source.hpp"
 
 namespace obs_lanvid::obs_integration {
@@ -57,6 +58,7 @@ bool collect_scene_item_cb(obs_scene_t*, obs_sceneitem_t* item, void* param) {
         return true;
     }
     if (id && std::strcmp(id, "lanvid_source") == 0) {
+        if (ctx->out_ullc_sources) ctx->out_ullc_sources->insert(src);
         if (!ctx->out_slots) return true;
         obs_data_t* st = obs_source_get_settings(src);
         if (st) {
@@ -118,6 +120,7 @@ void sync_obs_tally_now(bool only_if_changed = false) {
     // Always synchronize ULLC zero-copy D3D11 sources directly with Local\LanVidTdmaTable + QoS2 CS6 C(t),
     // independent of the legacy :5008 Intercom server.
     sync_ullc_sources_tally(pgm_ullc, pvw_ullc);
+    sync_lanvid_unified_sources_tally(pgm_ullc, pvw_ullc);
 
     const auto cfg = backend.settings().tally_intercom;
     if (!cfg.enabled || !cfg.auto_sync_obs_tally) return;

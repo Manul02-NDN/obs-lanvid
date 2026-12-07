@@ -45,6 +45,7 @@ struct UllcObsSourceData {
     // Graphics-thread-owned 3-slot KMT shared texture ring cache
     gs_texture_t* shared_tex[3] = {nullptr, nullptr, nullptr};
     uint32_t opened_kmt_handle[3] = {0, 0, 0};
+    uint16_t opened_ring_gen = 0;
     uint32_t replace_cursor = 0;
     gs_texture_t* current_tex = nullptr;
     uint64_t last_seq = 0;
@@ -123,7 +124,7 @@ std::string build_ullc_status_line(UllcObsSourceData* d) {
                   "%s | Stream #%u UDP :%u | %ux%u | Frames %llu | HLSL %.2f ms | RLC +%llu | %s (hold %u us)",
                   role_str,
                   unsigned(d->stream_id),
-                  unsigned(d->listen_port),
+                  unsigned(st.bound_udp_port ? st.bound_udp_port : d->listen_port),
                   unsigned(d->cur_width.load(std::memory_order_relaxed)),
                   unsigned(d->cur_height.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(st.frames_reconstructed),
@@ -140,7 +141,7 @@ const char* ullc_src_get_name(void* /*unused*/) {
 
 void ullc_src_get_defaults(obs_data_t* settings) {
     obs_data_set_default_int(settings, kPropStreamId, 1);
-    obs_data_set_default_int(settings, kPropListenPort, 5100);
+    obs_data_set_default_int(settings, kPropListenPort, 0);
     obs_data_set_default_bool(settings, kPropAutoTally, true);
 }
 
@@ -187,8 +188,9 @@ void ullc_src_update(void* data, obs_data_t* settings) {
     bool need_restart = false;
     {
         std::lock_guard<std::mutex> lk(d->cfg_mu);
-        const uint16_t new_sid = uint16_t(std::clamp<long long>(obs_data_get_int(settings, kPropStreamId), 1, 16));
-        const uint16_t new_port = uint16_t(std::clamp<long long>(obs_data_get_int(settings, kPropListenPort), 1024, 65535));
+        const uint16_t new_sid = uint16_t(std::clamp<long long>(obs_data_get_int(settings, kPropStreamId), 1, 65535));
+        const long long raw_port = obs_data_get_int(settings, kPropListenPort);
+        const uint16_t new_port = (raw_port <= 0) ? 0u : uint16_t(std::clamp<long long>(raw_port, 1024, 65535));
         const bool new_tally = obs_data_get_bool(settings, kPropAutoTally);
 
         need_restart = (!d->started || new_sid != d->stream_id || new_port != d->listen_port);
@@ -275,6 +277,11 @@ void ullc_src_video_render(void* data, gs_effect_t* effect) {
     ullc::UllcSharedGpuSlot slot_desc{};
     if (d->engine.acquire_latest_shared_frame(d->last_seq, slot_desc) &&
         slot_desc.dxgi_shared_handle != 0 && slot_desc.width > 0 && slot_desc.height > 0) {
+        const uint16_t slot_ring_gen = static_cast<uint16_t>((slot_desc.flags >> 16u) & 0xFFFFu);
+        if (slot_ring_gen != 0u && slot_ring_gen != d->opened_ring_gen) {
+            destroy_cached_shared_textures_gs(d);
+            d->opened_ring_gen = slot_ring_gen;
+        }
         d->last_seq = slot_desc.frame_seq;
         d->cur_width.store(slot_desc.width, std::memory_order_relaxed);
         d->cur_height.store(slot_desc.height, std::memory_order_relaxed);
@@ -317,8 +324,8 @@ obs_properties_t* ullc_src_get_properties(void* data) {
     auto* d = static_cast<UllcObsSourceData*>(data);
     obs_properties_t* props = obs_properties_create();
 
-    obs_properties_add_int(props, kPropStreamId, obs_module_text("LanVid.UllcSource.StreamId"), 1, 16, 1);
-    obs_properties_add_int(props, kPropListenPort, obs_module_text("LanVid.Source.ListenPort"), 1024, 65535, 1);
+    obs_properties_add_int(props, kPropStreamId, obs_module_text("LanVid.UllcSource.StreamId"), 1, 65535, 1);
+    obs_properties_add_int(props, kPropListenPort, obs_module_text("LanVid.Source.ListenPort"), 0, 65535, 1);
     obs_properties_add_bool(props, kPropAutoTally, obs_module_text("LanVid.Source.AutoTally"));
 
     obs_property_t* status = obs_properties_add_text(
@@ -336,7 +343,7 @@ void register_lanvid_ullc_source() {
     obs_source_info info{};
     info.id = "lanvid_ullc_source";
     info.type = OBS_SOURCE_TYPE_INPUT;
-    info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_SRGB | OBS_SOURCE_DO_NOT_DUPLICATE;
+    info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_SRGB | OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_DEPRECATED;
     info.get_name = ullc_src_get_name;
     info.create = ullc_src_create;
     info.destroy = ullc_src_destroy;
