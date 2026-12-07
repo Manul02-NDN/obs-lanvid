@@ -34,6 +34,9 @@
 #endif
 
 #if defined(_WIN32) && defined(OBS_LANVID_HAS_ULLC_D3D11)
+#ifdef slots
+#undef slots
+#endif
 #include <ullc/d3d11_receiver.hpp>
 #endif
 
@@ -1182,6 +1185,9 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                         if (lv_ullc_pc_client_send_start(lvsp_client, &scmd, &ack, 800) == 0 && ack.status == 0) {
                                             sent_lvsp_start = true;
                                             applied_reconfig_rev = cfg_rev;
+                                            if (ack.canonical_ctrl_port != 0u) {
+                                                d->ullc_engine.notify_camera_ctrl_port(ack.canonical_ctrl_port);
+                                            }
                                             if (ack.epoch_id > 0 || ack.t_hal_p50_us > 0) {
                                                 d->ullc_engine.notify_epoch_info(
                                                     ack.epoch_id ? ack.epoch_id : 1u,
