@@ -94,7 +94,7 @@ TallyIntercomPage::TallyIntercomPage(ILanVidBackend& backend, QWidget* parent)
     r4->setContentsMargins(0, 0, 0, 0);
     r4->setSpacing(8);
     ext_ic_host_ = new QLineEdit(ext_ic_row_widget_);
-    ext_ic_host_->setPlaceholderText("192.168.50.109");
+    ext_ic_host_->setPlaceholderText("198.51.100.10");
     ext_ic_port_ = new QSpinBox(ext_ic_row_widget_);
     ext_ic_port_->setRange(1024, 65535);
     ext_ic_port_->setPrefix("UDP :");

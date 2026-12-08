@@ -118,7 +118,7 @@ std::vector<NetInterfaceInfo> enumerate_real_nics(bool include_disconnected) {
         eth.friendly_name = "Ethernet 1GbE (Demo)";
         eth.type = NetInterfaceType::Ethernet;
         eth.is_up = true;
-        eth.ipv4 = "192.168.1.10";
+        eth.ipv4 = "198.51.100.10";
         eth.subnet_mask = "255.255.255.0";
         eth.link_speed_mbps = 1000;
         eth.if_index = 1;
@@ -130,7 +130,7 @@ std::vector<NetInterfaceInfo> enumerate_real_nics(bool include_disconnected) {
         wifi.friendly_name = "Wi-Fi 6E Backup (Demo)";
         wifi.type = NetInterfaceType::Wifi;
         wifi.is_up = true;
-        wifi.ipv4 = "192.168.1.11";
+        wifi.ipv4 = "198.51.100.11";
         wifi.subnet_mask = "255.255.255.0";
         wifi.link_speed_mbps = 1200;
         wifi.if_index = 2;
@@ -257,11 +257,11 @@ void MockLanVidBackend::init_demo_state_locked() {
     };
 
     tally_cams_.clear();
-    seed_cam(0, 1001, "CAM 1 · Wide", "iPhone 16 Pro", "192.168.1.41", 1920, 1080, 60.0,
+    seed_cam(0, 1001, "CAM 1 · Wide", "iPhone 16 Pro", "198.51.100.41", 1920, 1080, 60.0,
              "H.264", 18.4, 12.6, 86, 36, TallyState::Program, {239, 68, 68, 255});
-    seed_cam(1, 1002, "CAM 2 · Close-up", "iPhone 15 Pro Max", "192.168.1.42", 1920, 1080, 60.0,
+    seed_cam(1, 1002, "CAM 2 · Close-up", "iPhone 15 Pro Max", "198.51.100.42", 1920, 1080, 60.0,
              "H.265", 22.1, 14.2, 64, 39, TallyState::Preview, {34, 197, 94, 255});
-    seed_cam(2, 1003, "CAM 3 · Desk / LVC", "MacBook Studio Sender", "192.168.1.45", 1920, 1080, 60.0,
+    seed_cam(2, 1003, "CAM 3 · Desk / LVC", "MacBook Studio Sender", "198.51.100.45", 1920, 1080, 60.0,
              "DCT", 68.5, 3.4, 100, 31, TallyState::Standby, {59, 130, 246, 255});
 
     program_slot_ = 0;
@@ -271,9 +271,9 @@ void MockLanVidBackend::init_demo_state_locked() {
     intercom_live_.bound_port = settings_.tally_intercom.bind_port;
 
     peers_ = {
-        {"192.168.1.50", 5000, 1, "LanVid Monitor — Stage", "macOS", "ARM64 NEON", "video"},
-        {"192.168.1.62", 5000, 2, "FOH Broadcast PC", "Windows", "x86_64 AVX2", "video"},
-        {"192.168.1.74", 5006, 3, "Linux Recording Node", "Linux", "x86_64 AVX2", "video"},
+        {"198.51.100.50", 5000, 1, "LanVid Monitor — Stage", "macOS", "ARM64 NEON", "video"},
+        {"198.51.100.62", 5000, 2, "FOH Broadcast PC", "Windows", "x86_64 AVX2", "video"},
+        {"198.51.100.74", 5006, 3, "Linux Recording Node", "Linux", "x86_64 AVX2", "video"},
     };
 
     iso_state_.video_bus_open = settings_.videobus.publish_video_bus;
@@ -309,7 +309,7 @@ std::string MockLanVidBackend::preferred_lan_ip_locked() const {
         if (n.is_up && !n.ipv4.empty() && n.type != NetInterfaceType::Virtual) return n.ipv4;
     }
     if (!nics.empty()) return nics.front().ipv4;
-    return "192.168.1.10";
+    return "198.51.100.10";
 }
 
 void MockLanVidBackend::tick() {

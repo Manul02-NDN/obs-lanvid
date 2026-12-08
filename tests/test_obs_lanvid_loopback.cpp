@@ -196,11 +196,11 @@ int main(int argc, char* argv[]) {
     {
         auto split_ti = backend.settings().tally_intercom;
         split_ti.enable_voice_intercom = false;
-        split_ti.external_intercom_host = "192.168.50.109";
+        split_ti.external_intercom_host = "198.51.100.10";
         split_ti.external_intercom_port = 5024;
         backend.set_tally_intercom_config(split_ti);
         const std::string qr = backend.build_connection_qr_uri();
-        if (qr.find("ihost=192.168.50.109&iport=5024") == std::string::npos ||
+        if (qr.find("ihost=198.51.100.10&iport=5024") == std::string::npos ||
             qr.find("vport=15506") == std::string::npos) {
             lv_tally_intercom_destroy(cam_client);
             return fail("Split intercom QR URI missing vport or ihost/iport");

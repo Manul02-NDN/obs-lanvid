@@ -97,7 +97,7 @@ const char* flt_get_name(void* /*unused*/) {
 
 void flt_get_defaults(obs_data_t* s) {
     obs_data_set_default_bool(s, kFltEnable, false);
-    obs_data_set_default_string(s, kFltDestIp, "192.168.1.50");
+    obs_data_set_default_string(s, kFltDestIp, "127.0.0.1");
     obs_data_set_default_int(s, kFltDestPort, 5010);
     obs_data_set_default_int(s, kFltCodec, 0);
     obs_data_set_default_int(s, kFltQuality, 80);

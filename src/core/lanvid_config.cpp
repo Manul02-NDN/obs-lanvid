@@ -136,7 +136,7 @@ PluginSettings default_plugin_settings() {
     s.multicam.output_format = PixelFormat::Bgra8888;
 #endif
 
-    s.main_output.dest_ip = "192.168.1.50";
+    s.main_output.dest_ip = "127.0.0.1";
     s.main_output.dest_port = 5000;
     s.main_output.codec = CodecType::LanVidDct;
     s.main_output.quality = 80;

@@ -60,7 +60,7 @@ SenderChannelEditor::SenderChannelEditor(ILanVidBackend& backend, bool is_previe
 
     auto* extra_row = new QHBoxLayout();
     extra_dsts_edit_ = new QLineEdit(dst_card);
-    extra_dsts_edit_->setPlaceholderText("192.168.50.109:5008, 239.255.42.1:5006");
+    extra_dsts_edit_->setPlaceholderText("198.51.100.10:5008, 239.255.42.1:5006");
     extra_dsts_edit_->setToolTip(
         L("Одночасна передача на кілька приймачів без повторного кодування (ip:port через кому або multicast 239.x.x.x)",
           "Zero-re-encode simultaneous UDP fan-out to additional receivers (comma-separated ip:port or multicast 239.x.x.x)"));

@@ -129,7 +129,7 @@ MultiCamPage::MultiCamPage(ILanVidBackend& backend, QWidget* parent)
     insp_label_ = new QLineEdit(insp_card);
     auto* pin_row = new QHBoxLayout();
     insp_pin_ip_ = new QLineEdit(insp_card);
-    insp_pin_ip_->setPlaceholderText("192.168.1.41");
+    insp_pin_ip_->setPlaceholderText("198.51.100.10");
     auto* pin_btn = new QPushButton(L("Закріпити", "Pin"), insp_card);
     pin_btn->setProperty("compact", true);
     pin_row->addWidget(insp_pin_ip_, 1);
