@@ -1069,34 +1069,29 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                     // Auto-select first available ULLC camera on LAN
                     if (resolved_uuid.empty() && (loop_now - last_disc_tp) >= std::chrono::milliseconds(1200)) {
                         last_disc_tp = loop_now;
-                        const auto cams = run_lan_camera_discovery(200);
-                        // Pick first camera not already claimed by another unified source in this OBS process
-                        std::set<uint16_t> claimed_sids;
+                        const auto cams = run_lan_camera_discovery(380);
+                        // Atomically claim the first camera not already claimed by another unified source in OBS
                         {
                             std::lock_guard<std::mutex> ilk(g_unified_instances_mu);
+                            std::set<uint16_t> claimed_sids;
                             for (LanVidSourceData* other : g_unified_instances) {
                                 if (other && other != d) {
                                     const uint16_t osid = other->active_stream_id.load(std::memory_order_relaxed);
                                     if (osid != 0) claimed_sids.insert(osid);
                                 }
                             }
-                        }
-                        for (const auto& c : cams) {
-                            if (!c.supports_ullc && proto == 0) continue;
-                            const uint16_t cand_sid = lv_ullc_stream_id_from_uuid(c.uuid.c_str());
-                            if (claimed_sids.count(cand_sid) == 0) {
-                                resolved_uuid = c.uuid;
-                                resolved_ip = c.ip;
-                                resolved_lvsp_port = c.lvsp_port;
-                                resolved_supports_ullc = c.supports_ullc;
-                                break;
+                            for (const auto& c : cams) {
+                                if (!c.supports_ullc && proto == 0) continue;
+                                const uint16_t cand_sid = lv_ullc_stream_id_from_uuid(c.uuid.c_str());
+                                if (cand_sid != 0 && claimed_sids.count(cand_sid) == 0) {
+                                    d->active_stream_id.store(cand_sid, std::memory_order_relaxed);
+                                    resolved_uuid = c.uuid;
+                                    resolved_ip = c.ip;
+                                    resolved_lvsp_port = c.lvsp_port;
+                                    resolved_supports_ullc = c.supports_ullc;
+                                    break;
+                                }
                             }
-                        }
-                        if (resolved_uuid.empty() && !cams.empty() && (cams[0].supports_ullc || proto == 1)) {
-                            resolved_uuid = cams[0].uuid;
-                            resolved_ip = cams[0].ip;
-                            resolved_lvsp_port = cams[0].lvsp_port;
-                            resolved_supports_ullc = cams[0].supports_ullc;
                         }
                     }
                 }
@@ -1113,6 +1108,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
 
                     if (target_sid != 0u && target_sid != running_stream_id) {
                         close_lvsp_and_engine(true);
+                        d->active_stream_id.store(target_sid, std::memory_order_relaxed);
                         ullc::UllcD3d11ReceiverConfig ucfg{};
                         ucfg.stream_id = target_sid;
                         ucfg.listen_port = 0;  // 51220..51235 firewall pool or Secondary SHM attach
@@ -1134,6 +1130,9 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                  unsigned(target_sid),
                                  unsigned(d->ullc_engine.stats().bound_udp_port),
                                  prev_was_primary ? "PRIMARY" : "SECONDARY SHM");
+                        } else {
+                            d->active_stream_id.store(0, std::memory_order_relaxed);
+                            resolved_uuid.clear();
                         }
                     }
 
