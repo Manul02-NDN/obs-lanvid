@@ -66,6 +66,7 @@ constexpr const char* kPropResolution     = "ullc_resolution";     // 0=1080p60,
 constexpr const char* kPropSignalLoss     = "signal_loss_mode";    // 0=Hold Clean, 2=Transparent Black, 1=Standby Card
 constexpr const char* kPropAudioEnable    = "audio_enable";
 constexpr const char* kPropMicSyncMs      = "mic_sync_offset_ms";  // -100 .. +150 ms
+constexpr const char* kPropSyncDelay      = "multicam_sync_delay_frames"; // 0 .. 4 frames @ 60 fps (0 .. 66.7 ms)
 constexpr const char* kPropPhotonEst      = "photon_to_obs_est";
 constexpr const char* kPropStatus         = "stream_status";
 constexpr const char* kPropRefreshSlots   = "refresh_slots";
@@ -105,6 +106,9 @@ struct DiscoveredCamEntry {
     bool supports_ullc = true;
 };
 
+// One cached gs texture per KMT texture of the 8-slot ULLC shared ring (== ullc::UllcShmRingLayout::kSlotCount).
+constexpr int kKmtCacheSlots = 8;
+
 struct LanVidSourceData {
     obs_source_t* source = nullptr;
     std::mutex cfg_mu;
@@ -143,6 +147,9 @@ struct LanVidSourceData {
     double frame_timeout_ms = 25.0;
     int decode_threads = 0;
     int signal_loss_mode = 0;     // 0=Hold Clean (default M5.2), 2=Transparent Black (>500 ms), 1=Standby Card
+    // Gate M6.1 multicam alignment: render the KMT slot `published_seq - d` from the 8-slot shared ring
+    // (index-only, no copies / allocations). Lets a faster camera (iOS ~42 ms) line up with a slower one.
+    std::atomic<uint32_t> sync_delay_frames{0u};
     bool audio_enable = true;
     std::atomic<bool> audio_enable_atomic{true};
     double audio_buffer_ms = 12.0;
@@ -185,9 +192,10 @@ struct LanVidSourceData {
     std::atomic<bool> ullc_started{false};
     std::atomic<uint16_t> active_stream_id{0};
 
-    // Graphics-thread-owned 3-slot KMT Zero-Copy texture cache
-    gs_texture_t* shared_tex[3] = {nullptr, nullptr, nullptr};
-    uint32_t opened_kmt_handle[3] = {0, 0, 0};
+    // Graphics-thread-owned 8-slot KMT Zero-Copy texture cache
+    // (fewer entries would re-open shared textures every frame with the multicam sync delay enabled)
+    gs_texture_t* shared_tex[kKmtCacheSlots] = {};
+    uint32_t opened_kmt_handle[kKmtCacheSlots] = {};
     uint16_t opened_ring_gen = 0;
     uint32_t replace_cursor = 0;
     gs_texture_t* current_kmt_tex = nullptr;
@@ -249,7 +257,7 @@ void destroy_cpu_dyn_tex_gs(LanVidSourceData* d) {
 void destroy_cached_shared_textures_gs(LanVidSourceData* d) {
     d->current_kmt_tex = nullptr;
     d->ullc_last_seq = 0;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kKmtCacheSlots; ++i) {
         if (d->shared_tex[i]) {
             gs_texture_destroy(d->shared_tex[i]);
             d->shared_tex[i] = nullptr;
@@ -260,20 +268,20 @@ void destroy_cached_shared_textures_gs(LanVidSourceData* d) {
 
 gs_texture_t* resolve_or_open_kmt_texture_gs(LanVidSourceData* d, uint32_t kmt_handle) {
     if (kmt_handle == 0) return nullptr;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kKmtCacheSlots; ++i) {
         if (d->opened_kmt_handle[i] == kmt_handle && d->shared_tex[i] != nullptr) {
             return d->shared_tex[i];
         }
     }
     int slot = -1;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kKmtCacheSlots; ++i) {
         if (d->shared_tex[i] == nullptr) {
             slot = i;
             break;
         }
     }
     if (slot < 0) {
-        slot = int(d->replace_cursor % 3u);
+        slot = int(d->replace_cursor % uint32_t(kKmtCacheSlots));
         ++d->replace_cursor;
         gs_texture_destroy(d->shared_tex[slot]);
         d->shared_tex[slot] = nullptr;
@@ -446,9 +454,16 @@ std::string build_photon_est_line(LanVidSourceData* d) {
         const double hal_ms = st.cam_t_hal_p50_ms > 0.1 ? st.cam_t_hal_p50_ms : 42.8;
         const double total_ms = st.estimated_photon_to_obs_ms > 1.0 ? st.estimated_photon_to_obs_ms : (hal_ms + 27.4 + 3.4);
         const double rx_ms = std::max(1.0, total_ms - hal_ms - 3.4);
-        char buf[160];
-        std::snprintf(buf, sizeof(buf), "~%.0f мс (HAL %.1f мс + ULLC %.1f мс + OBS 3.4 мс)",
-                      std::round(total_ms), hal_ms, rx_ms);
+        const uint32_t dly = d->sync_delay_frames.load(std::memory_order_relaxed);
+        char buf[200];
+        if (dly == 0u) {
+            std::snprintf(buf, sizeof(buf), "~%.0f мс (HAL %.1f мс + ULLC %.1f мс + OBS 3.4 мс)",
+                          std::round(total_ms), hal_ms, rx_ms);
+        } else {
+            const double dly_ms = double(dly) * (1000.0 / 60.0);
+            std::snprintf(buf, sizeof(buf), "~%.0f мс (HAL %.1f мс + ULLC %.1f мс + OBS 3.4 мс + вирівнювання %.1f мс)",
+                          std::round(total_ms + dly_ms), hal_ms, rx_ms, dly_ms);
+        }
         return buf;
     }
 #else
@@ -723,6 +738,7 @@ void src_get_defaults(obs_data_t* settings) {
     obs_data_set_default_int(settings, kPropSignalLoss, 0);      // Hold Last Clean Frame
     obs_data_set_default_bool(settings, kPropAudioEnable, true);
     obs_data_set_default_int(settings, kPropMicSyncMs, 45);      // +45 ms Lip-Sync default for ULLC
+    obs_data_set_default_int(settings, kPropSyncDelay, 0);       // Gate M6.1: no multicam alignment delay
 
     // Legacy LVSP defaults
     obs_data_set_default_int(settings, kPropMode, 0);
@@ -850,6 +866,8 @@ void src_update(void* data, obs_data_t* settings) {
         d->frame_timeout_ms = new_timeout;
         d->decode_threads = new_threads;
         d->signal_loss_mode = int(obs_data_get_int(settings, kPropSignalLoss));
+        d->sync_delay_frames.store(uint32_t(std::clamp<long long>(obs_data_get_int(settings, kPropSyncDelay), 0, 4)),
+                                   std::memory_order_relaxed);
         d->audio_enable = obs_data_get_bool(settings, kPropAudioEnable);
         d->audio_enable_atomic.store(d->audio_enable, std::memory_order_relaxed);
         d->audio_buffer_ms = obs_data_get_double(settings, kPropAudioBufferMs);
@@ -1481,7 +1499,8 @@ void src_video_render(void* data, gs_effect_t* effect) {
     if (d->using_ullc_path.load(std::memory_order_acquire)) {
         ullc::UllcSharedGpuSlot slot_desc{};
         if (d->ullc_started.load(std::memory_order_acquire) &&
-            d->ullc_engine.acquire_latest_shared_frame(d->ullc_last_seq, slot_desc) &&
+            d->ullc_engine.acquire_shared_frame_delayed(
+                d->ullc_last_seq, d->sync_delay_frames.load(std::memory_order_relaxed), slot_desc) &&
             slot_desc.dxgi_shared_handle != 0 && slot_desc.width > 0 && slot_desc.height > 0) {
             const uint16_t slot_ring_gen = static_cast<uint16_t>((slot_desc.flags >> 16u) & 0xFFFFu);
             if (slot_ring_gen != 0u && slot_ring_gen != d->opened_ring_gen) {
@@ -1618,6 +1637,9 @@ obs_properties_t* src_get_properties(void* data) {
     obs_properties_add_bool(props, kPropAudioEnable, obs_module_text("LanVid.Source.AudioEnable"));
     obs_properties_add_int_slider(props, kPropMicSyncMs, obs_module_text("LanVid.Source.MicSyncOffset"),
                                   -100, 150, 1);
+    obs_property_t* sync_dly = obs_properties_add_int_slider(
+        props, kPropSyncDelay, obs_module_text("LanVid.Source.MulticamSyncDelay"), 0, 4, 1);
+    obs_property_set_long_description(sync_dly, obs_module_text("LanVid.Source.MulticamSyncDelay.Tooltip"));
     obs_property_t* photon = obs_properties_add_text(
         props, kPropPhotonEst, obs_module_text("LanVid.Source.PhotonToObs"), OBS_TEXT_DEFAULT);
     obs_property_set_enabled(photon, false);

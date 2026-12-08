@@ -1,6 +1,6 @@
 #pragma once
 // lanvid_ullc_source: Zero-Copy D3D11 GPU source for ULLC v12.2 cameras in OBS Studio (Windows x64).
-// Opens the 3-slot BGRA8 KMT shared texture ring directly via gs_texture_open_shared() on OBS's
+// Opens the 8-slot BGRA8 KMT shared texture ring directly via gs_texture_open_shared() on OBS's
 // discrete GPU (publishing obs_required_luid) and synchronizes OBS Program/Preview Tally to
 // Local\LanVidTdmaTable and QoS2 CS6 C(t) feedback.
 

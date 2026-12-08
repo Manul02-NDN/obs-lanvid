@@ -30,6 +30,9 @@ constexpr const char* kPropAutoTally  = "ullc_auto_tally";
 constexpr const char* kPropStatus     = "ullc_status";
 constexpr const char* kPropRefresh    = "ullc_refresh_status";
 
+// One cached gs texture per KMT texture of the 8-slot ULLC shared ring (== ullc::UllcShmRingLayout::kSlotCount).
+constexpr int kKmtCacheSlots = 8;
+
 struct UllcObsSourceData {
     obs_source_t* source = nullptr;
     std::mutex cfg_mu;
@@ -42,9 +45,10 @@ struct UllcObsSourceData {
     uint64_t obs_device_luid = 0;
     ullc::UllcD3d11ReceiverEngine engine;
 
-    // Graphics-thread-owned 3-slot KMT shared texture ring cache
-    gs_texture_t* shared_tex[3] = {nullptr, nullptr, nullptr};
-    uint32_t opened_kmt_handle[3] = {0, 0, 0};
+    // Graphics-thread-owned 8-slot KMT shared texture ring cache
+    // (fewer entries would re-open shared textures every frame with the multicam sync delay enabled)
+    gs_texture_t* shared_tex[kKmtCacheSlots] = {};
+    uint32_t opened_kmt_handle[kKmtCacheSlots] = {};
     uint16_t opened_ring_gen = 0;
     uint32_t replace_cursor = 0;
     gs_texture_t* current_tex = nullptr;
@@ -62,7 +66,7 @@ std::vector<UllcObsSourceData*> g_instances;
 void destroy_cached_shared_textures_gs(UllcObsSourceData* d) {
     d->current_tex = nullptr;
     d->last_seq = 0;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kKmtCacheSlots; ++i) {
         if (d->shared_tex[i]) {
             gs_texture_destroy(d->shared_tex[i]);
             d->shared_tex[i] = nullptr;
@@ -73,20 +77,20 @@ void destroy_cached_shared_textures_gs(UllcObsSourceData* d) {
 
 gs_texture_t* resolve_or_open_kmt_texture_gs(UllcObsSourceData* d, uint32_t kmt_handle) {
     if (kmt_handle == 0) return nullptr;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kKmtCacheSlots; ++i) {
         if (d->opened_kmt_handle[i] == kmt_handle && d->shared_tex[i] != nullptr) {
             return d->shared_tex[i];
         }
     }
     int slot = -1;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kKmtCacheSlots; ++i) {
         if (d->shared_tex[i] == nullptr) {
             slot = i;
             break;
         }
     }
     if (slot < 0) {
-        slot = int(d->replace_cursor % 3u);
+        slot = int(d->replace_cursor % uint32_t(kKmtCacheSlots));
         ++d->replace_cursor;
         gs_texture_destroy(d->shared_tex[slot]);
         d->shared_tex[slot] = nullptr;
