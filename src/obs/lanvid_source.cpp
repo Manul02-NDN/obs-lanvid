@@ -58,6 +58,7 @@ constexpr const char* kPropSavedIp        = "saved_camera_ip";
 constexpr const char* kPropSavedName      = "saved_camera_name";
 constexpr const char* kPropSavedLvspPort  = "saved_camera_lvsp_port";
 constexpr const char* kPropSavedHasUllc   = "saved_camera_has_ullc";
+constexpr const char* kPropSavedOs        = "saved_camera_os";
 
 constexpr const char* kPropProtocol       = "protocol_codec";      // 0=Auto, 1=ULLC, 2=HEVC, 3=H.264
 constexpr const char* kPropOnAirKbps      = "ullc_on_air_kbps";    // 25000, 35000, 50000, 65000
@@ -104,7 +105,18 @@ struct DiscoveredCamEntry {
     std::string ip;
     uint16_t lvsp_port = 5029;
     bool supports_ullc = true;
+    std::string os;  // "ios", "android", ... ("" = older camera without the TXT `os` key)
 };
+
+// "ios" -> "iOS", "android" -> "Android" ...; "" for an unknown platform.
+std::string os_display_name(const std::string& os) {
+    if (os == "ios") return "iOS";
+    if (os == "android") return "Android";
+    if (os == "macos") return "macOS";
+    if (os == "windows") return "Windows";
+    if (os == "linux") return "Linux";
+    return {};
+}
 
 // One cached gs texture per KMT texture of the 8-slot ULLC shared ring (== ullc::UllcShmRingLayout::kSlotCount).
 constexpr int kKmtCacheSlots = 8;
@@ -121,6 +133,7 @@ struct LanVidSourceData {
     std::string saved_name;
     uint16_t saved_lvsp_port = 5029;
     bool saved_has_ullc = true;
+    std::string saved_os;
 
     int protocol_codec = 0;       // 0=Auto, 1=ULLC, 2=HEVC, 3=H.264
     uint32_t on_air_kbps = 35000;
@@ -384,6 +397,7 @@ std::vector<DiscoveredCamEntry> run_lan_camera_discovery(int timeout_ms) {
         e.ip = raw[i].ip;
         e.lvsp_port = raw[i].lvsp_port ? raw[i].lvsp_port : 5029;
         e.supports_ullc = (raw[i].supports_ullc != 0);
+        e.os = raw[i].os;
         out.push_back(std::move(e));
     }
 #else
@@ -414,8 +428,9 @@ void populate_camera_dropdown(obs_property_t* prop, LanVidSourceData* d, int tim
     for (const auto& c : cams) {
         const std::string val = "uuid:" + c.uuid;
         if (!saved_uuid.empty() && c.uuid == saved_uuid) saved_found = true;
-        std::string label = c.name + " — " + c.ip;
-        label += c.supports_ullc ? " [ULLC]" : " [LVSP]";
+        const std::string os_name = os_display_name(c.os);
+        std::string label = c.name + " [" + (os_name.empty() ? "" : os_name + " • ") +
+                            (c.supports_ullc ? "ULLC" : "LVSP") + "] — " + c.ip;
         obs_property_list_add_string(prop, label.c_str(), val.c_str());
     }
 
@@ -466,10 +481,26 @@ std::string build_photon_est_line(LanVidSourceData* d) {
         }
         return buf;
     }
-#else
-    (void)d;
 #endif
-    return "~74 мс (ULLC v12.2 Zero-Copy, типовий зсув мікрофона +45 мс)";
+    // Not live yet: typical Photon-to-OBS PGM of the selected camera's platform (Gate M6: iOS Metal TX ~42 ms,
+    // Android Vulkan TX ~74 ms) plus the multicam alignment delay of this source.
+    std::string os;
+    uint32_t dly = 0u;
+    if (d) {
+        std::lock_guard<std::mutex> lk(d->cfg_mu);
+        os = d->saved_os;
+        dly = d->sync_delay_frames.load(std::memory_order_relaxed);
+    }
+    const bool ios = (os == "ios");
+    const double base_ms = ios ? 42.0 : 74.0;
+    char buf[200];
+    if (dly == 0u) {
+        std::snprintf(buf, sizeof(buf), "~%.0f мс (%s ULLC v12.2, типово)", base_ms, ios ? "iOS Metal" : "Android Vulkan");
+    } else {
+        std::snprintf(buf, sizeof(buf), "~%.0f мс (%s ULLC v12.2 %.0f мс + вирівнювання %u × 16,7 мс)",
+                      base_ms + double(dly) * (1000.0 / 60.0), ios ? "iOS Metal" : "Android Vulkan", base_ms, unsigned(dly));
+    }
+    return buf;
 }
 
 std::string build_status_line(LanVidSourceData* d, int receive_mode, int slot_index) {
@@ -586,6 +617,7 @@ bool on_camera_or_proto_changed(void* data, obs_properties_t* props, obs_propert
                 obs_data_set_string(settings, kPropSavedName, c.name.c_str());
                 obs_data_set_int(settings, kPropSavedLvspPort, c.lvsp_port);
                 obs_data_set_bool(settings, kPropSavedHasUllc, c.supports_ullc);
+                obs_data_set_string(settings, kPropSavedOs, c.os.c_str());
                 break;
             }
         }
@@ -792,6 +824,7 @@ void src_update(void* data, obs_data_t* settings) {
         std::string s_name = obs_data_get_string(settings, kPropSavedName);
         uint16_t s_port = uint16_t(std::clamp<long long>(obs_data_get_int(settings, kPropSavedLvspPort), 1, 65535));
         bool s_ullc = obs_data_get_bool(settings, kPropSavedHasUllc);
+        std::string s_os = obs_data_get_string(settings, kPropSavedOs);
 
         if (new_cam_sel.rfind("uuid:", 0) == 0) {
             const std::string sel_uuid = new_cam_sel.substr(5);
@@ -802,6 +835,8 @@ void src_update(void* data, obs_data_t* settings) {
                     s_name = c.name;
                     s_port = c.lvsp_port;
                     s_ullc = c.supports_ullc;
+                    s_os = c.os;
+                    obs_data_set_string(settings, kPropSavedOs, s_os.c_str());
                     obs_data_set_string(settings, kPropSavedUuid, s_uuid.c_str());
                     obs_data_set_string(settings, kPropSavedIp, s_ip.c_str());
                     obs_data_set_string(settings, kPropSavedName, s_name.c_str());
@@ -827,6 +862,7 @@ void src_update(void* data, obs_data_t* settings) {
         d->saved_name = s_name;
         d->saved_lvsp_port = s_port ? s_port : 5029;
         d->saved_has_ullc = s_ullc;
+        d->saved_os = s_os;
         d->protocol_codec = new_proto;
         d->on_air_kbps = new_on_air;
         d->preview_eco = new_pvw_eco;
