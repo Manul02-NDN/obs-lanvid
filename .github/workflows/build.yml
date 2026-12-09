@@ -46,7 +46,9 @@ jobs:
           path: obs-lanvid-linux-x86_64.tar.gz
 
   build-macos:
-    runs-on: macos-15
+    # `macos-26` arm64 pool: since 2026-12-07 GitHub could not acquire `macos-15` arm64 runners (cancelled at 15 min).
+    runs-on: macos-26
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -55,7 +57,7 @@ jobs:
           path: .deps/lanvid-src
       - name: Install ninja, fetch obs-deps Qt6, OBS 31.1.1 headers & OBS.app
         run: |
-          brew install ninja
+          command -v ninja >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install ninja
           mkdir -p .deps/qt6 .deps/obs-studio-src
           curl -fsSL https://github.com/obsproject/obs-deps/releases/download/2025-07-11/macos-deps-qt6-2025-07-11-universal.tar.xz | tar -xJ -C .deps/qt6
           curl -fsSL https://github.com/obsproject/obs-studio/archive/refs/tags/31.1.1.tar.gz | tar -xz --strip-components=1 -C .deps/obs-studio-src obs-studio-31.1.1/libobs obs-studio-31.1.1/frontend/api
