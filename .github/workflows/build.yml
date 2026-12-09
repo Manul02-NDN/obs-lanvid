@@ -46,8 +46,9 @@ jobs:
           path: obs-lanvid-linux-x86_64.tar.gz
 
   build-macos:
-    # `macos-26` arm64 pool: since 2026-12-07 GitHub could not acquire `macos-15` arm64 runners (cancelled at 15 min).
-    runs-on: macos-26
+    # Hosted macOS arm64 pools (`macos-15`, `macos-26`) have failed runner acquisition since 2026-12-07
+    # ("not acquired by Runner of type hosted", capacity constraints) -> Intel runner; the OBS.app DMG follows the host.
+    runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -61,7 +62,8 @@ jobs:
           mkdir -p .deps/qt6 .deps/obs-studio-src
           curl -fsSL https://github.com/obsproject/obs-deps/releases/download/2025-07-11/macos-deps-qt6-2025-07-11-universal.tar.xz | tar -xJ -C .deps/qt6
           curl -fsSL https://github.com/obsproject/obs-studio/archive/refs/tags/31.1.1.tar.gz | tar -xz --strip-components=1 -C .deps/obs-studio-src obs-studio-31.1.1/libobs obs-studio-31.1.1/frontend/api
-          curl -fsSL https://github.com/obsproject/obs-studio/releases/download/31.1.1/OBS-Studio-31.1.1-macOS-Apple.dmg -o /tmp/obs.dmg
+          OBS_FLAVOR=Apple; [ "$(uname -m)" = "x86_64" ] && OBS_FLAVOR=Intel
+          curl -fsSL "https://github.com/obsproject/obs-studio/releases/download/31.1.1/OBS-Studio-31.1.1-macOS-${OBS_FLAVOR}.dmg" -o /tmp/obs.dmg
           hdiutil attach /tmp/obs.dmg -nobrowse -mountpoint /tmp/obs-mnt
       - name: Build & Install LanVid Video SDK
         run: |
