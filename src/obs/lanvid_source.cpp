@@ -1015,6 +1015,8 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
         bool sent_lvsp_start = false;
         bool prev_was_primary = false;
         uint64_t applied_reconfig_rev = 0;
+        uint32_t tel_key = 0xFFFFFFFFu, tel_w = 0u, tel_h = 0u;
+        uint64_t tel_last_ns = 0;
         std::string last_cam_sel_key;
         auto last_disc_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
         auto last_connect_try = std::chrono::steady_clock::now() - std::chrono::seconds(5);
@@ -1298,6 +1300,33 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                     }
                                 }
                             }
+                        }
+
+                        // Field telemetry in the OBS log: role / tally / epoch / size changes and a 10 s summary.
+                        const auto ts = d->ullc_engine.stats();
+                        const uint32_t tel_now_key = (ts.is_primary ? 1u : 0u) | (uint32_t(ts.effective_tally) << 1u) |
+                                                     (uint32_t(ts.epoch_id) << 8u) | (uint32_t(ts.firewall_or_isolation_blocked) << 16u);
+                        if (tel_now_key != tel_key || ts.frame_width != tel_w || ts.frame_height != tel_h) {
+                            blog(LOG_INFO, "[obs-lanvid][ULLC] #%u %s :%u tally=%s epoch=%u %ux%u ring_gen=%u consumers=%u%s",
+                                 unsigned(running_stream_id), ts.is_primary ? "Primary" : "Secondary",
+                                 unsigned(ts.bound_udp_port), ts.effective_tally ? "ON_AIR" : "PREVIEW",
+                                 unsigned(ts.epoch_id), ts.frame_width, ts.frame_height, ts.ring_generation,
+                                 ts.active_consumers, ts.firewall_or_isolation_blocked ? " UDP_BLOCKED" : "");
+                            tel_key = tel_now_key;
+                            tel_w = ts.frame_width;
+                            tel_h = ts.frame_height;
+                        }
+                        const uint64_t tel_now_ns = obs_now_ns();
+                        if (tel_now_ns - tel_last_ns >= 10'000'000'000ULL) {
+                            blog(LOG_INFO, "[obs-lanvid][ULLC] #%u stats: %.2f fps, %.1f Mbps, QDel P99 %.2f ms, GPU %.0f us, "
+                                           "rANS %.0f us, clean %u/%u, FEC rec %llu, frames %llu, urgent C(t) %llu, takeovers %u, align %u fr",
+                                 unsigned(running_stream_id), ts.measured_fps, ts.wire_mbps, ts.qdel_p99_ms,
+                                 ts.last_gpu_recon_us, ts.last_rans_dec_us, ts.last_clean_sbs, ts.total_sbs,
+                                 static_cast<unsigned long long>(ts.fec_recovered_pkts),
+                                 static_cast<unsigned long long>(ts.frames_reconstructed),
+                                 static_cast<unsigned long long>(ts.urgent_tally_c_sent), ts.takeover_events,
+                                 unsigned(d->sync_delay_frames.load(std::memory_order_relaxed)));
+                            tel_last_ns = tel_now_ns;
                         }
                     }
 
