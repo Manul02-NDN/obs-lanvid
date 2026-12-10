@@ -1017,6 +1017,8 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
         uint64_t applied_reconfig_rev = 0;
         uint32_t tel_key = 0xFFFFFFFFu, tel_w = 0u, tel_h = 0u;
         uint64_t tel_last_ns = 0;
+        uint64_t tel_pcm_frames = 0;  // 48 kHz camera-microphone frames handed to OBS
+        uint64_t tel_prev_pcm = 0, tel_prev_mic = 0, tel_prev_ic_rx = 0, tel_prev_ic_tx = 0;
         std::string last_cam_sel_key;
         auto last_disc_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
         auto last_connect_try = std::chrono::steady_clock::now() - std::chrono::seconds(5);
@@ -1329,6 +1331,47 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                  static_cast<unsigned long long>(ts.anchors_received),
                                  static_cast<unsigned long long>(ts.urgent_tally_c_sent), ts.takeover_events,
                                  unsigned(d->sync_delay_frames.load(std::memory_order_relaxed)));
+                            // Same window, the two side channels of the LVSP session: camera microphone (hub port) and
+                            // intercom voice (Tally port). (+N) = since the previous line.
+                            int mic_slot = -1;
+                            uint64_t mic_pkts = 0;
+                            double mic_buf_ms = 0.0;
+                            float mic_peak = -120.0f;
+                            for (const auto& s : global_backend().multicam_slots()) {
+                                if (resolved_ip.empty() || !s.bound || s.sender_ip != resolved_ip) continue;
+                                mic_slot = s.index;
+                                mic_pkts = s.audio_packets;
+                                mic_buf_ms = s.audio_buffer_ms;
+                                mic_peak = s.audio_peak_dbfs;
+                                break;
+                            }
+                            bool ic_found = false, ic_op_speaking = false;
+                            uint64_t ic_rx = 0, ic_tx = 0;
+                            for (const auto& c : global_backend().tally_cameras()) {
+                                if (resolved_ip.empty() || !c.connected || c.address.rfind(resolved_ip + ":", 0) != 0) continue;
+                                ic_found = true;
+                                ic_rx = c.intercom_rx_pkts;
+                                ic_tx = c.intercom_tx_pkts;
+                                ic_op_speaking = c.operator_speaking;
+                                break;
+                            }
+                            const auto ic = global_backend().intercom_live_state();
+                            const auto delta = [](uint64_t now, uint64_t& prev) {
+                                const uint64_t dv = now >= prev ? now - prev : now;  // a counter restart counts from zero
+                                prev = now;
+                                return static_cast<unsigned long long>(dv);
+                            };
+                            const unsigned long long d_mic = delta(mic_pkts, tel_prev_mic);
+                            const unsigned long long d_pcm = delta(tel_pcm_frames, tel_prev_pcm);
+                            const unsigned long long d_rx = delta(ic_rx, tel_prev_ic_rx);
+                            const unsigned long long d_tx = delta(ic_tx, tel_prev_ic_tx);
+                            blog(LOG_INFO, "[obs-lanvid][ULLC] #%u LVSP audio: mic slot %d pkts %llu (+%llu), PCM to OBS %.2f s (+%.2f), "
+                                           "buffer %.0f ms, peak %.1f dBFS | intercom :%u %s rx %llu (+%llu) tx %llu (+%llu)%s%s",
+                                 unsigned(running_stream_id), mic_slot, static_cast<unsigned long long>(mic_pkts), d_mic,
+                                 double(tel_pcm_frames) / 48000.0, double(d_pcm) / 48000.0, mic_buf_ms, double(mic_peak),
+                                 unsigned(ic.bound_port), ic_found ? "camera linked" : "no camera link",
+                                 static_cast<unsigned long long>(ic_rx), d_rx, static_cast<unsigned long long>(ic_tx), d_tx,
+                                 ic_op_speaking ? " OPERATOR" : "", ic.director_speaking ? " DIRECTOR" : "");
                             tel_last_ns = tel_now_ns;
                         }
                     }
@@ -1349,6 +1392,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                 const int got_audio = global_backend().pop_multicam_audio_pcm16(
                                     uint32_t(audio_slot), audio_pcm.data(), 480);
                                 if (got_audio <= 0) break;
+                                tel_pcm_frames += uint64_t(got_audio);
                                 const uint64_t cur_ns = obs_now_ns();
                                 const int64_t drift_ns = (audio_ts_ns == 0) ? 0 : int64_t(cur_ns) - int64_t(audio_ts_ns);
                                 if (audio_ts_ns == 0 || drift_ns > 100'000'000LL || drift_ns < -100'000'000LL) {

@@ -216,6 +216,8 @@ struct MultiCamSlotState {
     int32_t battery_pct = -1;
     int32_t temp_c = -100;
     float audio_peak_dbfs = -120.0f;
+    uint64_t audio_packets = 0;    // camera microphone packets received on the hub port
+    double audio_buffer_ms = 0.0;  // current audio jitter-buffer depth
     TallyState tally = TallyState::Standby;
     bool recording = false;
     bool vcam_active = false;

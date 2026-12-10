@@ -817,6 +817,8 @@ std::vector<MultiCamSlotState> SdkLanVidBackend::multicam_slots() const {
                 s.assigned_cam_tag = ext.assigned_cam_tag;
                 s.config_synced = ext.config_synced != 0;
                 s.codec_is_hw = ext.decoder_is_hw != 0;
+                s.audio_packets = ext.audio_packets;
+                s.audio_buffer_ms = ext.audio_buffer_ms;
             }
         }
         out.push_back(std::move(s));
