@@ -466,24 +466,26 @@ std::string build_photon_est_line(LanVidSourceData* d) {
 #if defined(_WIN32) && defined(OBS_LANVID_HAS_ULLC_D3D11)
     if (d && d->ullc_started.load(std::memory_order_acquire)) {
         const auto st = d->ullc_engine.stats();
-        const double hal_ms = st.cam_t_hal_p50_ms > 0.1 ? st.cam_t_hal_p50_ms : 42.8;
-        const double total_ms = st.estimated_photon_to_obs_ms > 1.0 ? st.estimated_photon_to_obs_ms : (hal_ms + 27.4 + 3.4);
+        const double hal_ms = st.cam_t_hal_p50_ms > 0.1 ? st.cam_t_hal_p50_ms : 38.4;
+        const double total_ms = st.estimated_photon_to_obs_ms > 1.0 ? st.estimated_photon_to_obs_ms : (hal_ms + 16.5 + 3.4);
         const double rx_ms = std::max(1.0, total_ms - hal_ms - 3.4);
         const uint32_t dly = d->sync_delay_frames.load(std::memory_order_relaxed);
-        char buf[200];
+        const double dly_ms = double(dly) * (1000.0 / 60.0);
+        const double final_ms = std::round(total_ms + dly_ms);
+        char buf[260];
         if (dly == 0u) {
-            std::snprintf(buf, sizeof(buf), "~%.0f мс (HAL %.1f мс + ULLC %.1f мс + OBS 3.4 мс)",
-                          std::round(total_ms), hal_ms, rx_ms);
+            std::snprintf(buf, sizeof(buf),
+                          "~%.0f мс (HAL %.1f + ULLC %.1f + OBS 3.4 мс) · X32/REAPER: +%.0f мс",
+                          final_ms, hal_ms, rx_ms, final_ms);
         } else {
-            const double dly_ms = double(dly) * (1000.0 / 60.0);
-            std::snprintf(buf, sizeof(buf), "~%.0f мс (HAL %.1f мс + ULLC %.1f мс + OBS 3.4 мс + вирівнювання %.1f мс)",
-                          std::round(total_ms + dly_ms), hal_ms, rx_ms, dly_ms);
+            std::snprintf(buf, sizeof(buf),
+                          "~%.0f мс (HAL %.1f + ULLC %.1f + OBS 3.4 + вирівн. %.1f мс) · X32/REAPER: +%.0f мс",
+                          final_ms, hal_ms, rx_ms, dly_ms, final_ms);
         }
         return buf;
     }
 #endif
-    // Not live yet: typical Photon-to-OBS PGM of the selected camera's platform (Gate M6: iOS Metal TX ~42 ms,
-    // Android Vulkan TX ~74 ms) plus the multicam alignment delay of this source.
+    // Not live yet: post-M8-B Photon-to-OBS PGM budget (iOS Metal ~42 ms, Android VK+AHB ~59 ms)
     std::string os;
     uint32_t dly = 0u;
     if (d) {
@@ -492,13 +494,17 @@ std::string build_photon_est_line(LanVidSourceData* d) {
         dly = d->sync_delay_frames.load(std::memory_order_relaxed);
     }
     const bool ios = (os == "ios");
-    const double base_ms = ios ? 42.0 : 74.0;
-    char buf[200];
+    const double base_ms = ios ? 42.0 : 59.0;
+    const double final_ms = std::round(base_ms + double(dly) * (1000.0 / 60.0));
+    char buf[260];
     if (dly == 0u) {
-        std::snprintf(buf, sizeof(buf), "~%.0f мс (%s ULLC v12.2, типово)", base_ms, ios ? "iOS Metal" : "Android Vulkan");
+        std::snprintf(buf, sizeof(buf),
+                      "~%.0f мс (%s ULLC v12.2, типово) · X32/REAPER: +%.0f мс",
+                      final_ms, ios ? "iOS Metal" : "Android VK+AHB", final_ms);
     } else {
-        std::snprintf(buf, sizeof(buf), "~%.0f мс (%s ULLC v12.2 %.0f мс + вирівнювання %u × 16,7 мс)",
-                      base_ms + double(dly) * (1000.0 / 60.0), ios ? "iOS Metal" : "Android Vulkan", base_ms, unsigned(dly));
+        std::snprintf(buf, sizeof(buf),
+                      "~%.0f мс (%s %.0f мс + вирівн. %u×16,7 мс) · X32/REAPER: +%.0f мс",
+                      final_ms, ios ? "iOS Metal" : "Android VK+AHB", base_ms, unsigned(dly), final_ms);
     }
     return buf;
 }
@@ -510,11 +516,10 @@ std::string build_status_line(LanVidSourceData* d, int receive_mode, int slot_in
         const auto st = d->ullc_engine.stats();
         const uint16_t port = st.bound_udp_port;
         if (st.firewall_or_isolation_blocked) {
-            char warn[320];
+            char warn[360];
             std::snprintf(warn, sizeof(warn),
-                          "⚠️ UDP порт %u заблоковано Windows Firewall або увімкнено AP Isolation на роутері (камера надіслала %llu кадрів, отримано 0 UDP пакетів)",
-                          unsigned(port ? port : 51220u),
-                          static_cast<unsigned long long>(d->last_cam_tx_frames.load(std::memory_order_relaxed)));
+                          "⚠️ LVSP підключено, але пакети відео UDP 51220–51235 не надходять > 1.5 с — перевірте Windows Firewall або AP Isolation на роутері (порт :%u)",
+                          unsigned(port ? port : 51220u));
             return warn;
         }
         const double lip_ms = st.estimated_photon_to_obs_ms > 1.0 ? st.estimated_photon_to_obs_ms : 73.6;
@@ -528,14 +533,37 @@ std::string build_status_line(LanVidSourceData* d, int receive_mode, int slot_in
         } else {
             role_str = "Shared Zero-Copy (:" + std::to_string(port) + ")";
         }
-        char buf[360];
+        std::string health_str;
+        if (st.battery_pct <= 100u) {
+            const bool low_bat = (st.battery_pct <= 15u && !st.battery_charging);
+            health_str += low_bat ? " | ⚠️ Бат " : " | Бат ";
+            health_str += std::to_string(unsigned(st.battery_pct)) + "%";
+            if (st.battery_charging) health_str += "⚡";
+        }
+        if (st.thermal_level >= 4u) {
+            health_str += " | 🔥 CRITICAL";
+        } else if (st.thermal_level >= 3u) {
+            health_str += " | ⚠️ SEVERE";
+        } else if (st.thermal_level == 2u) {
+            health_str += " | Тепло: MOD";
+        }
+        std::string diag_str;
+        if (st.gpu_is_integrated_with_discrete) {
+            diag_str += " | ⚠️ Увага: рендер працює на інтегрованій iGPU за наявності дискретної відеокарти — оберіть High-Performance GPU";
+        }
+        if (st.qwave_service_stopped) {
+            diag_str += " | ⚠️ Служба QWAVE зупинена — зворотний канал C(t) працює без пріоритету CS6 / DSCP 48";
+        }
+        char buf[640];
         std::snprintf(buf, sizeof(buf),
-                      "Роль: %s | %.0f fps | QDel P99: %.1f мс | EW-RLC: +%llu | Lip-Sync: ~%.0f мс",
+                      "Роль: %s | %.0f fps | QDel P99: %.1f мс | EW-RLC: +%llu | Lip-Sync: ~%.0f мс%s%s",
                       role_str.c_str(),
                       fps,
                       qdel_ms,
                       static_cast<unsigned long long>(st.fec_recovered_pkts),
-                      std::round(lip_ms));
+                      std::round(lip_ms),
+                      health_str.c_str(),
+                      diag_str.c_str());
         return buf;
     }
 #endif
@@ -1025,6 +1053,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
         auto last_connect_try = std::chrono::steady_clock::now() - std::chrono::seconds(5);
 
         auto close_lvsp_and_engine = [&](bool allow_send_stop) {
+            d->ullc_engine.notify_lvsp_connected(false);
             if (d->ullc_started.load(std::memory_order_acquire)) {
                 const bool was_last = d->ullc_engine.stop_and_check_last_consumer();
                 d->ullc_started.store(false, std::memory_order_release);
@@ -1242,6 +1271,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                         LV_UllcStartAck ack{};
                                         if (lv_ullc_pc_client_send_start(lvsp_client, &scmd, &ack, 800) == 0 && ack.status == 0) {
                                             sent_lvsp_start = true;
+                                            d->ullc_engine.notify_lvsp_connected(true);
                                             applied_reconfig_rev = cfg_rev;
                                             if (ack.canonical_ctrl_port != 0u) {
                                                 d->ullc_engine.notify_camera_ctrl_port(ack.canonical_ctrl_port);
@@ -1290,6 +1320,10 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                     if (pr == 1) {
                                         d->ullc_engine.notify_epoch_info(
                                             ep.epoch_id, ep.width, ep.height, ep.thermal_level, ep.t_hal_p50_us);
+                                        uint8_t bat_pct = 255u, bat_chg = 0u;
+                                        if (lv_ullc_unpack_battery(ep.reserved, &bat_pct, &bat_chg)) {
+                                            d->ullc_engine.notify_battery_status(bat_pct, bat_chg != 0u);
+                                        }
                                         d->ullc_engine.notify_lvsp_camera_tx_frames(ep.tx_frames_sent);
                                         d->last_cam_tx_frames.store(ep.tx_frames_sent, std::memory_order_relaxed);
                                         d->cam_thermal_level.store(ep.thermal_level, std::memory_order_relaxed);
@@ -1297,6 +1331,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                         lv_ullc_pc_client_destroy(lvsp_client);
                                         lvsp_client = nullptr;
                                         sent_lvsp_start = false;
+                                        d->ullc_engine.notify_lvsp_connected(false);
                                         break;
                                     } else {
                                         break;
@@ -1397,11 +1432,22 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                         }
                         if (audio_slot < 0 && slot_cfg >= 0) audio_slot = slot_cfg;
                         if (audio_slot >= 0) {
+                            float chunk_peak = 0.0f;
+                            double chunk_sq_sum = 0.0;
+                            size_t chunk_samples = 0u;
                             for (int chunk = 0; chunk < 4; ++chunk) {
                                 const int got_audio = global_backend().pop_multicam_audio_pcm16(
                                     uint32_t(audio_slot), audio_pcm.data(), 480);
                                 if (got_audio <= 0) break;
                                 tel_pcm_frames += uint64_t(got_audio);
+                                const size_t nsamp = size_t(got_audio) * 2u;
+                                for (size_t si = 0; si < nsamp; ++si) {
+                                    const float s = float(audio_pcm[si]) * (1.0f / 32768.0f);
+                                    const float a = std::fabs(s);
+                                    if (a > chunk_peak) chunk_peak = a;
+                                    chunk_sq_sum += double(s) * double(s);
+                                }
+                                chunk_samples += nsamp;
                                 const uint64_t cur_ns = obs_now_ns();
                                 const int64_t drift_ns = (audio_ts_ns == 0) ? 0 : int64_t(cur_ns) - int64_t(audio_ts_ns);
                                 if (audio_ts_ns == 0 || drift_ns > 100'000'000LL || drift_ns < -100'000'000LL) {
@@ -1416,6 +1462,12 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                 a.timestamp = audio_ts_ns;
                                 obs_source_output_audio(d->source, &a);
                                 audio_ts_ns += (uint64_t(got_audio) * 1'000'000'000ull) / 48000ull;
+                            }
+                            if (chunk_samples > 0u) {
+                                const float peak_db = (chunk_peak > 1e-6f) ? (20.0f * std::log10(chunk_peak)) : -120.0f;
+                                const float rms = float(std::sqrt(chunk_sq_sum / double(chunk_samples)));
+                                const float rms_db = (rms > 1e-6f) ? (20.0f * std::log10(rms)) : -120.0f;
+                                d->ullc_engine.notify_audio_levels(peak_db, rms_db);
                             }
                         }
                     }
