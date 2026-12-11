@@ -1018,6 +1018,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
         uint32_t tel_key = 0xFFFFFFFFu, tel_w = 0u, tel_h = 0u;
         uint64_t tel_last_ns = 0;
         uint64_t tel_pcm_frames = 0;  // 48 kHz camera-microphone frames handed to OBS
+        uint64_t tel_mic_seen = 0, tel_mic_seen_ns = 0, tel_mic_gap_ns = 0;  // longest pause between microphone packets
         uint64_t tel_prev_pcm = 0, tel_prev_mic = 0, tel_prev_ic_rx = 0, tel_prev_ic_tx = 0;
         std::string last_cam_sel_key;
         auto last_disc_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
@@ -1366,12 +1367,13 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                             const unsigned long long d_rx = delta(ic_rx, tel_prev_ic_rx);
                             const unsigned long long d_tx = delta(ic_tx, tel_prev_ic_tx);
                             blog(LOG_INFO, "[obs-lanvid][ULLC] #%u LVSP audio: mic slot %d pkts %llu (+%llu), PCM to OBS %.2f s (+%.2f), "
-                                           "buffer %.0f ms, peak %.1f dBFS | intercom :%u %s rx %llu (+%llu) tx %llu (+%llu)%s%s",
+                                           "gap max %.0f ms, buffer %.0f ms, peak %.1f dBFS | intercom :%u %s rx %llu (+%llu) tx %llu (+%llu)%s%s",
                                  unsigned(running_stream_id), mic_slot, static_cast<unsigned long long>(mic_pkts), d_mic,
-                                 double(tel_pcm_frames) / 48000.0, double(d_pcm) / 48000.0, mic_buf_ms, double(mic_peak),
+                                 double(tel_pcm_frames) / 48000.0, double(d_pcm) / 48000.0, double(tel_mic_gap_ns) * 1e-6, mic_buf_ms, double(mic_peak),
                                  unsigned(ic.bound_port), ic_found ? "camera linked" : "no camera link",
                                  static_cast<unsigned long long>(ic_rx), d_rx, static_cast<unsigned long long>(ic_tx), d_tx,
                                  ic_op_speaking ? " OPERATOR" : "", ic.director_speaking ? " DIRECTOR" : "");
+                            tel_mic_gap_ns = 0;
                             tel_last_ns = tel_now_ns;
                         }
                     }
@@ -1383,6 +1385,13 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                         for (const auto& s : cam_slots) {
                             if (!resolved_ip.empty() && s.bound && s.sender_ip == resolved_ip) {
                                 audio_slot = s.index;
+                                if (s.audio_packets != tel_mic_seen) {
+                                    const uint64_t seen_ns = obs_now_ns();
+                                    if (tel_mic_seen_ns != 0 && s.audio_packets > tel_mic_seen)
+                                        tel_mic_gap_ns = std::max(tel_mic_gap_ns, seen_ns - tel_mic_seen_ns);
+                                    tel_mic_seen = s.audio_packets;
+                                    tel_mic_seen_ns = seen_ns;
+                                }
                                 break;
                             }
                         }
