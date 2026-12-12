@@ -1402,12 +1402,12 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                             }
 
                             // Auto-recover if the phone app restarted/reinstalled while OBS stayed open:
-                            // if 0 UDP packets arrived for > 2.5 s after LVSP_ULLC_START, reconnect :5029 and re-start!
+                            // if 0 UDP packets arrived for > 10.0 s after LVSP_ULLC_START, reconnect :5029 and re-start!
                             if (sent_lvsp_start) {
                                 if (st.rx_packets != last_ullc_rx_pkts) {
                                     last_ullc_rx_pkts = st.rx_packets;
                                     last_ullc_rx_tp = loop_now;
-                                } else if ((loop_now - last_ullc_rx_tp) >= std::chrono::milliseconds(2500)) {
+                                } else if ((loop_now - last_ullc_rx_tp) >= std::chrono::milliseconds(10000)) {
                                     last_ullc_rx_tp = loop_now;
                                     if (lvsp_client) {
                                         lv_ullc_pc_client_destroy(lvsp_client);
