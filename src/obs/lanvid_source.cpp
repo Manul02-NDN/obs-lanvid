@@ -136,8 +136,8 @@ struct LanVidSourceData {
     std::string saved_os;
 
     int protocol_codec = 0;       // 0=Auto, 1=ULLC, 2=HEVC, 3=H.264
-    uint32_t on_air_kbps = 35000;
-    bool preview_eco = true;
+    uint32_t on_air_kbps = 55000;
+    bool preview_eco = false;
     int ullc_resolution = 0;      // 0=1080p60, 1=720p60
     int mic_sync_ms = 45;
     uint64_t ullc_cfg_rev = 1;
@@ -828,8 +828,8 @@ void src_get_defaults(obs_data_t* settings) {
     obs_data_set_default_bool(settings, kPropSavedHasUllc, true);
 
     obs_data_set_default_int(settings, kPropProtocol, 0);        // Auto (ULLC v12.2 when supported)
-    obs_data_set_default_int(settings, kPropOnAirKbps, 35000);   // 35 Mbps default
-    obs_data_set_default_bool(settings, kPropPreviewEco, true);  // 12 Mbps + Quasi-TDMA ON by default
+    obs_data_set_default_int(settings, kPropOnAirKbps, 55000);   // 55 Mbps Studio HQ default
+    obs_data_set_default_bool(settings, kPropPreviewEco, false); // Full 60 fps + L2 quality always by default!
     obs_data_set_default_int(settings, kPropResolution, 0);      // 1920x1080 @ 60 fps
     obs_data_set_default_int(settings, kPropSignalLoss, 0);      // Hold Last Clean Frame
     obs_data_set_default_bool(settings, kPropAudioEnable, true);
@@ -1180,9 +1180,9 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                         resolved_supports_ullc = saved_has_ullc;
                     }
                     if ((resolved_ip.empty() || (!lvsp_client && d->ullc_started.load() && d->ullc_engine.stats().is_primary)) &&
-                        (loop_now - last_disc_tp) >= std::chrono::milliseconds(1500)) {
+                        (loop_now - last_disc_tp) >= std::chrono::milliseconds(900)) {
                         last_disc_tp = loop_now;
-                        const auto cams = run_lan_camera_discovery(200);
+                        const auto cams = run_lan_camera_discovery(180);
                         for (const auto& c : cams) {
                             if (c.uuid == resolved_uuid) {
                                 resolved_ip = c.ip;
@@ -1195,9 +1195,9 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                 } else {
                     // Auto-select first available ULLC camera on LAN (or re-resolve IP if cleared after DHCP/timeout!)
                     if ((resolved_uuid.empty() || resolved_ip.empty()) &&
-                        (loop_now - last_disc_tp) >= std::chrono::milliseconds(1200)) {
+                        (loop_now - last_disc_tp) >= std::chrono::milliseconds(800)) {
                         last_disc_tp = loop_now;
-                        const auto cams = run_lan_camera_discovery(380);
+                        const auto cams = run_lan_camera_discovery(250);
                         // Atomically claim the first camera not already claimed by another unified source in OBS
                         {
                             std::lock_guard<std::mutex> ilk(g_unified_instances_mu);
@@ -1294,13 +1294,13 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                             prev_was_primary = true;
 
                             if (!lvsp_client && !resolved_ip.empty() && st.bound_udp_port > 0 &&
-                                (loop_now - last_connect_try) >= std::chrono::milliseconds(800)) {
+                                (loop_now - last_connect_try) >= std::chrono::milliseconds(400)) {
                                 last_connect_try = loop_now;
                                 lvsp_client = lv_ullc_pc_client_create();
                                 char routed_ip[48]{};
                                 if (lv_ullc_pc_client_connect_and_get_routed_ip(
                                         lvsp_client, resolved_ip.c_str(), resolved_lvsp_port,
-                                        routed_ip, sizeof(routed_ip), 600) == 0) {
+                                        routed_ip, sizeof(routed_ip), 450) == 0) {
                                     lvsp_connect_failures = 0;
                                     if (failover_takeover) {
                                         // Zero-reconfig WAIT_ABANDONED takeover: UDP packets are already flowing
@@ -1865,8 +1865,9 @@ obs_properties_t* src_get_properties(void* data) {
         props, kPropOnAirKbps, obs_module_text("LanVid.Source.OnAirBitrate"),
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(br, "25 Мбіт/с", 25000);
-    obs_property_list_add_int(br, "35 Мбіт/с (Рекомендовано)", 35000);
-    obs_property_list_add_int(br, "50 Мбіт/с", 50000);
+    obs_property_list_add_int(br, "35 Мбіт/с", 35000);
+    obs_property_list_add_int(br, "45 Мбіт/с", 45000);
+    obs_property_list_add_int(br, "55 Мбіт/с (Студія HQ — рекомендовано)", 55000);
     obs_property_list_add_int(br, "65 Мбіт/с", 65000);
     obs_properties_add_bool(props, kPropPreviewEco, obs_module_text("LanVid.Source.PreviewEco"));
 
@@ -1971,19 +1972,19 @@ void sync_lanvid_unified_sources_tally(const std::set<obs_source_t*>& pgm_source
         if (!auto_t) continue;
 
         uint8_t next_tally = 0u;
-        if (pgm_sources.count(d->source) > 0 || d->active_on_pgm.load(std::memory_order_acquire)) {
+        if (pgm_sources.count(d->source) > 0 ||
+            d->active_on_pgm.load(std::memory_order_acquire) ||
+            obs_source_active(d->source)) {
             next_tally = 2u;  // ProgramOnAir (0 us hold delay, full On-Air bitrate, S_anchor)
-        } else if (pvw_sources.count(d->source) > 0) {
-            next_tally = 1u;  // PreviewOffAir (12 Mbps eco + Quasi-TDMA)
+        } else if (pvw_sources.count(d->source) > 0 || obs_source_showing(d->source)) {
+            next_tally = 1u;  // PreviewOffAir
         }
-        const uint8_t prev = d->tally_state.exchange(next_tally, std::memory_order_acq_rel);
-        if (prev != next_tally) {
+        d->tally_state.store(next_tally, std::memory_order_release);
 #if defined(_WIN32) && defined(OBS_LANVID_HAS_ULLC_D3D11)
-            if (d->ullc_started.load(std::memory_order_acquire)) {
-                d->ullc_engine.set_obs_tally_state(next_tally);
-            }
-#endif
+        if (d->ullc_started.load(std::memory_order_acquire)) {
+            d->ullc_engine.set_obs_tally_state(next_tally);
         }
+#endif
     }
 }
 
