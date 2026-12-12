@@ -136,9 +136,11 @@ struct LanVidSourceData {
     std::string saved_os;
 
     int protocol_codec = 0;       // 0=Auto, 1=ULLC, 2=HEVC, 3=H.264
-    uint32_t on_air_kbps = 55000;
+    uint32_t on_air_kbps = 40000;
     bool preview_eco = false;
     int ullc_resolution = 0;      // 0=1080p60, 1=720p60
+    std::atomic<uint32_t> ullc_canvas_w{1920};
+    std::atomic<uint32_t> ullc_canvas_h{1080};
     int mic_sync_ms = 45;
     uint64_t ullc_cfg_rev = 1;
 
@@ -828,7 +830,7 @@ void src_get_defaults(obs_data_t* settings) {
     obs_data_set_default_bool(settings, kPropSavedHasUllc, true);
 
     obs_data_set_default_int(settings, kPropProtocol, 0);        // Auto (ULLC v12.2 when supported)
-    obs_data_set_default_int(settings, kPropOnAirKbps, 55000);   // 55 Mbps Studio HQ default
+    obs_data_set_default_int(settings, kPropOnAirKbps, 40000);   // 40 Mbps Studio HQ default (0 Wi-Fi bursts alongside NDI)
     obs_data_set_default_bool(settings, kPropPreviewEco, false); // Full 60 fps + L2 quality always by default!
     obs_data_set_default_int(settings, kPropResolution, 0);      // 1920x1080 @ 60 fps
     obs_data_set_default_int(settings, kPropSignalLoss, 0);      // Hold Last Clean Frame
@@ -931,6 +933,8 @@ void src_update(void* data, obs_data_t* settings) {
         d->on_air_kbps = new_on_air;
         d->preview_eco = new_pvw_eco;
         d->ullc_resolution = new_res;
+        d->ullc_canvas_w.store((new_res == 1) ? 1280u : 1920u, std::memory_order_relaxed);
+        d->ullc_canvas_h.store((new_res == 1) ? 720u : 1080u, std::memory_order_relaxed);
         d->mic_sync_ms = mic_sync_ms;
         proto = new_proto;
 
@@ -1320,7 +1324,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                         scmd.height = (ullc_res == 1) ? 720u : 1080u;
                                         scmd.fps = 60u;
                                         scmd.on_air_kbps = on_air_kbps;
-                                        scmd.preview_kbps = pvw_eco ? 12000u : on_air_kbps;
+                                        scmd.preview_kbps = pvw_eco ? 25000u : on_air_kbps;
                                         scmd.auto_tally_bitrate = pvw_eco ? 1u : 0u;
                                         scmd.initial_tally = d->tally_state.load(std::memory_order_relaxed);
 
@@ -1367,7 +1371,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                 rcmd.height = (ullc_res == 1) ? 720u : 1080u;
                                 rcmd.fps = 60u;
                                 rcmd.on_air_kbps = on_air_kbps;
-                                rcmd.preview_kbps = pvw_eco ? 12000u : on_air_kbps;
+                                rcmd.preview_kbps = pvw_eco ? 25000u : on_air_kbps;
                                 rcmd.auto_tally_bitrate = pvw_eco ? 1u : 0u;
                                 if (lv_ullc_pc_client_send_reconfig(lvsp_client, &rcmd) == 0) {
                                     applied_reconfig_rev = cfg_rev;
@@ -1760,8 +1764,10 @@ void src_video_render(void* data, gs_effect_t* effect) {
                 d->opened_ring_gen = slot_ring_gen;
             }
             d->ullc_last_seq = slot_desc.frame_seq;
-            d->cur_width.store(slot_desc.width, std::memory_order_relaxed);
-            d->cur_height.store(slot_desc.height, std::memory_order_relaxed);
+            // Keep logical OBS source dimensions locked to configured ULLC canvas (1920x1080 or 1280x720) so a
+            // thermal 720p step smoothly scales to 16:9 full-canvas instead of shrinking into the top-left corner!
+            d->cur_width.store(d->ullc_canvas_w.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            d->cur_height.store(d->ullc_canvas_h.load(std::memory_order_relaxed), std::memory_order_relaxed);
             d->last_live_frame_ns.store(obs_now_ns(), std::memory_order_relaxed);
             d->current_kmt_tex = resolve_or_open_kmt_texture_gs(
                 d, static_cast<uint32_t>(slot_desc.dxgi_shared_handle));
@@ -1777,16 +1783,23 @@ void src_video_render(void* data, gs_effect_t* effect) {
         gs_texture_t* tex = d->current_kmt_tex;
         if (!tex) return;
 
-        const uint32_t cx = d->cur_width.load(std::memory_order_relaxed);
-        const uint32_t cy = d->cur_height.load(std::memory_order_relaxed);
+        const uint32_t cx = d->ullc_canvas_w.load(std::memory_order_relaxed);
+        const uint32_t cy = d->ullc_canvas_h.load(std::memory_order_relaxed);
+        d->cur_width.store(cx, std::memory_order_relaxed);
+        d->cur_height.store(cy, std::memory_order_relaxed);
 
+        const bool tex_has_srgb_srv = (gs_texture_get_color_format(tex) == GS_BGRA);
         const bool prev_srgb = gs_framebuffer_srgb_enabled();
-        gs_enable_framebuffer_srgb(true);
+        gs_enable_framebuffer_srgb(tex_has_srgb_srv);
         gs_blend_state_push();
         gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
 
         gs_eparam_t* const image = gs_effect_get_param_by_name(effect, "image");
-        gs_effect_set_texture_srgb(image, tex);
+        if (tex_has_srgb_srv) {
+            gs_effect_set_texture_srgb(image, tex);
+        } else {
+            gs_effect_set_texture(image, tex);
+        }
         gs_draw_sprite(tex, 0, cx, cy);
 
         gs_blend_state_pop();
@@ -1866,8 +1879,9 @@ obs_properties_t* src_get_properties(void* data) {
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(br, "25 Мбіт/с", 25000);
     obs_property_list_add_int(br, "35 Мбіт/с", 35000);
+    obs_property_list_add_int(br, "40 Мбіт/с (Студія HQ — рекомендовано)", 40000);
     obs_property_list_add_int(br, "45 Мбіт/с", 45000);
-    obs_property_list_add_int(br, "55 Мбіт/с (Студія HQ — рекомендовано)", 55000);
+    obs_property_list_add_int(br, "55 Мбіт/с", 55000);
     obs_property_list_add_int(br, "65 Мбіт/с", 65000);
     obs_properties_add_bool(props, kPropPreviewEco, obs_module_text("LanVid.Source.PreviewEco"));
 

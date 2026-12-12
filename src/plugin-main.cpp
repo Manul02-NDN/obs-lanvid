@@ -209,7 +209,7 @@ MODULE_EXPORT bool obs_module_load(void) {
         });
 
     const auto diag = backend.runtime_diagnostics();
-    blog(LOG_INFO, "[obs-lanvid] Loaded v%s (backend=%s, SDK v%s, hub=%s :%u, tally=%s :%u)",
+    blog(LOG_INFO, "[obs-lanvid] Loaded v%s (backend=%s, SDK v%s, ULLC=KMT-sRGB-v12.2, hub=%s :%u, tally=%s :%u)",
          OBS_LANVID_VERSION,
          backend.is_live_sdk() ? "LanVidSDK LIVE" : "UI Preview Mock",
          diag.sdk_version.c_str(),

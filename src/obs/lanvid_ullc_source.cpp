@@ -299,13 +299,18 @@ void ullc_src_video_render(void* data, gs_effect_t* effect) {
     const uint32_t cx = d->cur_width.load(std::memory_order_relaxed);
     const uint32_t cy = d->cur_height.load(std::memory_order_relaxed);
 
+    const bool tex_has_srgb_srv = (gs_texture_get_color_format(tex) == GS_BGRA);
     const bool prev_srgb = gs_framebuffer_srgb_enabled();
-    gs_enable_framebuffer_srgb(true);
+    gs_enable_framebuffer_srgb(tex_has_srgb_srv);
     gs_blend_state_push();
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
 
     gs_eparam_t* const image = gs_effect_get_param_by_name(effect, "image");
-    gs_effect_set_texture_srgb(image, tex);
+    if (tex_has_srgb_srv) {
+        gs_effect_set_texture_srgb(image, tex);
+    } else {
+        gs_effect_set_texture(image, tex);
+    }
     gs_draw_sprite(tex, 0, cx, cy);
 
     gs_blend_state_pop();
