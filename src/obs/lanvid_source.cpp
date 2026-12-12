@@ -1089,6 +1089,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
         auto last_connect_try = std::chrono::steady_clock::now() - std::chrono::seconds(5);
         uint64_t last_ullc_rx_pkts = 0ull;
         auto last_ullc_rx_tp = std::chrono::steady_clock::now();
+        int lvsp_connect_failures = 0;
 
         auto close_lvsp_and_engine = [&](bool allow_send_stop) {
             d->ullc_engine.notify_lvsp_connected(false);
@@ -1192,8 +1193,9 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                         }
                     }
                 } else {
-                    // Auto-select first available ULLC camera on LAN
-                    if (resolved_uuid.empty() && (loop_now - last_disc_tp) >= std::chrono::milliseconds(1200)) {
+                    // Auto-select first available ULLC camera on LAN (or re-resolve IP if cleared after DHCP/timeout!)
+                    if ((resolved_uuid.empty() || resolved_ip.empty()) &&
+                        (loop_now - last_disc_tp) >= std::chrono::milliseconds(1200)) {
                         last_disc_tp = loop_now;
                         const auto cams = run_lan_camera_discovery(380);
                         // Atomically claim the first camera not already claimed by another unified source in OBS
@@ -1206,16 +1208,30 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                     if (osid != 0) claimed_sids.insert(osid);
                                 }
                             }
-                            for (const auto& c : cams) {
-                                if (!c.supports_ullc && proto == 0) continue;
-                                const uint16_t cand_sid = lv_ullc_stream_id_from_uuid(c.uuid.c_str());
-                                if (cand_sid != 0 && claimed_sids.count(cand_sid) == 0) {
-                                    d->active_stream_id.store(cand_sid, std::memory_order_relaxed);
-                                    resolved_uuid = c.uuid;
-                                    resolved_ip = c.ip;
-                                    resolved_lvsp_port = c.lvsp_port;
-                                    resolved_supports_ullc = c.supports_ullc;
-                                    break;
+                            bool matched_existing = false;
+                            if (!resolved_uuid.empty()) {
+                                for (const auto& c : cams) {
+                                    if (c.uuid == resolved_uuid) {
+                                        resolved_ip = c.ip;
+                                        resolved_lvsp_port = c.lvsp_port;
+                                        resolved_supports_ullc = c.supports_ullc;
+                                        matched_existing = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!matched_existing && resolved_uuid.empty()) {
+                                for (const auto& c : cams) {
+                                    if (!c.supports_ullc && proto == 0) continue;
+                                    const uint16_t cand_sid = lv_ullc_stream_id_from_uuid(c.uuid.c_str());
+                                    if (cand_sid != 0 && claimed_sids.count(cand_sid) == 0) {
+                                        d->active_stream_id.store(cand_sid, std::memory_order_relaxed);
+                                        resolved_uuid = c.uuid;
+                                        resolved_ip = c.ip;
+                                        resolved_lvsp_port = c.lvsp_port;
+                                        resolved_supports_ullc = c.supports_ullc;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1285,6 +1301,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                 if (lv_ullc_pc_client_connect_and_get_routed_ip(
                                         lvsp_client, resolved_ip.c_str(), resolved_lvsp_port,
                                         routed_ip, sizeof(routed_ip), 600) == 0) {
+                                    lvsp_connect_failures = 0;
                                     if (failover_takeover) {
                                         // Zero-reconfig WAIT_ABANDONED takeover: UDP packets are already flowing
                                         // to bound_udp_port; keep passive TCP control socket open for EPOCH_INFO/STOP!
@@ -1333,8 +1350,12 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                 } else {
                                     lv_ullc_pc_client_destroy(lvsp_client);
                                     lvsp_client = nullptr;
-                                    // Clear cached IP so DHCP changes trigger fresh mDNS lookup
-                                    if (cam_sel != "manual") resolved_ip.clear();
+                                    // Clear cached IP only after 3 consecutive failures so transient startup hiccups retry fast,
+                                    // while real DHCP changes still trigger fresh mDNS/peer lookup!
+                                    if (++lvsp_connect_failures >= 3 && cam_sel != "manual") {
+                                        lvsp_connect_failures = 0;
+                                        resolved_ip.clear();
+                                    }
                                 }
                             }
 
