@@ -400,6 +400,42 @@ std::vector<DiscoveredCamEntry> run_lan_camera_discovery(int timeout_ms) {
         e.os = raw[i].os;
         out.push_back(std::move(e));
     }
+
+    // Windows Defender Firewall may drop unicast replies to ephemeral UDP broadcast/mDNS sockets while cameras
+    // are ALREADY connected to OBS Hub (:5006) or Tally (:5022, ON AIR red border). Probe every connected peer IP
+    // directly over unicast TCP :5029 (`lv_camera_query_ip`) so auto-discovery always finds them in < 120 ms!
+    std::vector<std::string> candidate_ips;
+    auto add_cand_ip = [&](const std::string& ip) {
+        if (ip.empty() || ip == "0.0.0.0") return;
+        for (const auto& ex : out) {
+            if (ex.ip == ip) return;
+        }
+        for (const auto& c : candidate_ips) {
+            if (c == ip) return;
+        }
+        candidate_ips.push_back(ip);
+    };
+    for (const auto& s : global_backend().multicam_slots()) {
+        if (s.bound && !s.sender_ip.empty()) add_cand_ip(s.sender_ip);
+    }
+    for (const auto& tc : global_backend().tally_cameras()) {
+        if (!tc.connected || tc.address.empty()) continue;
+        const auto colon = tc.address.find(':');
+        add_cand_ip(colon != std::string::npos ? tc.address.substr(0, colon) : tc.address);
+    }
+    for (const auto& ip : candidate_ips) {
+        LV_DiscoveredCamera q{};
+        if (lv_camera_query_ip(ip.c_str(), 5029, &q, 140) == 0 && q.ip[0]) {
+            DiscoveredCamEntry e;
+            e.uuid = q.uuid[0] ? q.uuid : q.ip;
+            e.name = q.name[0] ? q.name : "LanVid Camera";
+            e.ip = q.ip;
+            e.lvsp_port = q.lvsp_port ? q.lvsp_port : 5029;
+            e.supports_ullc = (q.supports_ullc != 0);
+            e.os = q.os;
+            out.push_back(std::move(e));
+        }
+    }
 #else
     (void)timeout_ms;
 #endif
@@ -1051,6 +1087,8 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
         std::string last_cam_sel_key;
         auto last_disc_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
         auto last_connect_try = std::chrono::steady_clock::now() - std::chrono::seconds(5);
+        uint64_t last_ullc_rx_pkts = 0ull;
+        auto last_ullc_rx_tp = std::chrono::steady_clock::now();
 
         auto close_lvsp_and_engine = [&](bool allow_send_stop) {
             d->ullc_engine.notify_lvsp_connected(false);
@@ -1184,9 +1222,10 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                     }
                 }
 
-                if (proto == 0 && !resolved_supports_ullc && !resolved_uuid.empty()) {
-                    // Camera only speaks LVSP HEVC/H.264 -> fall through cleanly to LVSP receiver
-                    close_lvsp_and_engine(true);
+                if (proto == 0 && (resolved_uuid.empty() || !resolved_supports_ullc)) {
+                    // Either still searching for a ULLC camera or camera only speaks LVSP HEVC/H.264 ->
+                    // fall through cleanly to LVSP Hub receiver so an active :5006 stream is NEVER blacked out!
+                    close_lvsp_and_engine(!resolved_uuid.empty());
                     d->using_ullc_path.store(false, std::memory_order_release);
                 } else {
                     d->using_ullc_path.store(true, std::memory_order_release);
@@ -1271,6 +1310,8 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                         LV_UllcStartAck ack{};
                                         if (lv_ullc_pc_client_send_start(lvsp_client, &scmd, &ack, 800) == 0 && ack.status == 0) {
                                             sent_lvsp_start = true;
+                                            last_ullc_rx_pkts = st.rx_packets;
+                                            last_ullc_rx_tp = loop_now;
                                             d->ullc_engine.notify_lvsp_connected(true);
                                             applied_reconfig_rev = cfg_rev;
                                             if (ack.canonical_ctrl_port != 0u) {
@@ -1336,6 +1377,23 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                     } else {
                                         break;
                                     }
+                                }
+                            }
+
+                            // Auto-recover if the phone app restarted/reinstalled while OBS stayed open:
+                            // if 0 UDP packets arrived for > 2.5 s after LVSP_ULLC_START, reconnect :5029 and re-start!
+                            if (sent_lvsp_start) {
+                                if (st.rx_packets != last_ullc_rx_pkts) {
+                                    last_ullc_rx_pkts = st.rx_packets;
+                                    last_ullc_rx_tp = loop_now;
+                                } else if ((loop_now - last_ullc_rx_tp) >= std::chrono::milliseconds(2500)) {
+                                    last_ullc_rx_tp = loop_now;
+                                    if (lvsp_client) {
+                                        lv_ullc_pc_client_destroy(lvsp_client);
+                                        lvsp_client = nullptr;
+                                    }
+                                    sent_lvsp_start = false;
+                                    d->ullc_engine.notify_lvsp_connected(false);
                                 }
                             }
                         }
