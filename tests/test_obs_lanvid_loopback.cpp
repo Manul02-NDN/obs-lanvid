@@ -108,6 +108,7 @@ int main(int argc, char* argv[]) {
     int rx_frames = 0;
     int rx_audio_frames = 0;
 
+    const auto loop_t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 30; ++i) {
         for (int y = 0; y < kH; ++y) {
             uint8_t* row = bgra.data() + size_t(y) * size_t(kW) * 4;
@@ -118,7 +119,8 @@ int main(int argc, char* argv[]) {
                 row[x * 4 + 3] = 255;
             }
         }
-        const uint32_t ts = uint32_t(i * 33333);
+        const uint32_t ts = static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - loop_t0).count());
         backend.push_sender_video_packed(false, bgra.data(), kW * 4, kW, kH,
                                          obs_lanvid::PixelFormat::Bgra8888, ts);
         backend.push_sender_audio(false, audio_tx.data(), 480, 48000, 2,
@@ -233,7 +235,8 @@ int main(int argc, char* argv[]) {
         int fanout_ok = 0, relay_ok = 0;
         uint32_t fid_fanout = 0, fid_relay = 0;
         for (int i = 0; i < 20; ++i) {
-            const uint32_t ts = uint32_t((30 + i) * 33333);
+            const uint32_t ts = static_cast<uint32_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - loop_t0).count());
             backend.push_sender_video_packed(false, bgra.data(), kW * 4, kW, kH,
                                              obs_lanvid::PixelFormat::Bgra8888, ts);
             std::this_thread::sleep_for(std::chrono::milliseconds(20));

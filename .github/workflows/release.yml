@@ -27,7 +27,8 @@ jobs:
 
   release-macos:
     needs: version
-    runs-on: macos-15
+    runs-on: macos-26-intel
+    timeout-minutes: 25
     env:
       V: ${{ needs.version.outputs.v }}
     steps:
@@ -38,11 +39,12 @@ jobs:
           path: .deps/lanvid-src
       - name: Install tools & fetch OBS 31.1.1 + Qt6
         run: |
-          brew install ninja
+          command -v ninja >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install ninja
           mkdir -p .deps/qt6 .deps/obs-studio-src
           curl -fsSL https://github.com/obsproject/obs-deps/releases/download/2025-07-11/macos-deps-qt6-2025-07-11-universal.tar.xz | tar -xJ -C .deps/qt6
           curl -fsSL https://github.com/obsproject/obs-studio/archive/refs/tags/31.1.1.tar.gz | tar -xz --strip-components=1 -C .deps/obs-studio-src obs-studio-31.1.1/libobs obs-studio-31.1.1/frontend/api
-          curl -fsSL https://github.com/obsproject/obs-studio/releases/download/31.1.1/OBS-Studio-31.1.1-macOS-Apple.dmg -o /tmp/obs.dmg
+          OBS_FLAVOR=Apple; [ "$(uname -m)" = "x86_64" ] && OBS_FLAVOR=Intel
+          curl -fsSL "https://github.com/obsproject/obs-studio/releases/download/31.1.1/OBS-Studio-31.1.1-macOS-${OBS_FLAVOR}.dmg" -o /tmp/obs.dmg
           hdiutil attach /tmp/obs.dmg -nobrowse -mountpoint /tmp/obs-mnt
       - name: Build LanVid Video SDK
         run: |
@@ -165,15 +167,42 @@ jobs:
         with:
           repository: Manul02-NDN/lanvid
           path: .deps/lanvid-src
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ullc-codec
+          path: .deps/ullc-codec
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-      - name: Fetch obs-deps Qt6
+      - name: Fetch obs-deps Qt6 & OBS 31.1.1 Windows import libraries
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path .deps/qt6 | Out-Null
+          New-Item -ItemType Directory -Force -Path .deps/qt6, .deps/obs-studio-src, .deps/obs-win-libs | Out-Null
           Invoke-WebRequest -Uri "https://github.com/obsproject/obs-deps/releases/download/2025-07-11/windows-deps-qt6-2025-07-11-x64.zip" -OutFile .deps/qt6.zip
           Expand-Archive -Path .deps/qt6.zip -DestinationPath .deps/qt6 -Force
+          Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/archive/refs/tags/31.1.1.tar.gz" -OutFile .deps/obs-src.tar.gz
+          & tar -xzf .deps/obs-src.tar.gz --strip-components=1 -C .deps/obs-studio-src obs-studio-31.1.1/libobs obs-studio-31.1.1/frontend/api
+          Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/releases/download/31.1.1/OBS-Studio-31.1.1-Windows-x64.zip" -OutFile .deps/obs-win64.zip
+          Expand-Archive -Path .deps/obs-win64.zip -DestinationPath .deps/obs-win64 -Force
+          function New-ImpLib([string]$Dll, [string]$Lib, [string]$Def) {
+            $name = [System.IO.Path]::GetFileName($Dll)
+            $dump = & dumpbin /EXPORTS $Dll
+            $ex = [System.Collections.Generic.List[string]]::new()
+            $inT = $false
+            foreach ($l in $dump) {
+              if ($l -match '^\s*ordinal\s+hint\s+RVA\s+name') { $inT = $true; continue }
+              if ($inT) {
+                if ($l -match '^\s*Summary') { break }
+                if ($l -match '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z_][A-Za-z0-9_@?$]*)') {
+                  $ex.Add("    $($Matches[1])")
+                }
+              }
+            }
+            @("LIBRARY $name", "EXPORTS") + $ex | Set-Content -Path $Def -Encoding ASCII
+            & lib /NOLOGO /MACHINE:X64 "/DEF:$Def" "/OUT:$Lib"
+          }
+          New-ImpLib ".deps\obs-win64\bin\64bit\obs.dll" ".deps\obs-win-libs\obs.lib" ".deps\obs-win-libs\obs.def"
+          New-ImpLib ".deps\obs-win64\bin\64bit\obs-frontend-api.dll" ".deps\obs-win-libs\obs-frontend-api.lib" ".deps\obs-win-libs\obs-frontend-api.def"
       - name: Build LanVid Video SDK
         shell: pwsh
         run: |
@@ -186,20 +215,43 @@ jobs:
             "-DCMAKE_INSTALL_PREFIX=$PWD/.deps/lanvid-sdk"
           cmake --build .deps/lanvid-build --parallel
           cmake --install .deps/lanvid-build
-      - name: Build, Test & Package Windows UI Preview + Live SDK (.zip)
+      - name: Build, Test & Package Windows OBS Plugin + Control Center (.zip)
         shell: pwsh
         run: |
-          cmake --preset windows-x64 -DOBS_LANVID_BUILD_PLUGIN=OFF -DOBS_LANVID_ENABLE_SDK=ON "-DLANVID_SDK_DIR=$PWD/.deps/lanvid-sdk"
-          cmake --build --preset windows-x64 --parallel
+          cmake -S . -B build-win64 -G Ninja `
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+            "-DCMAKE_PREFIX_PATH=$PWD/.deps/qt6" `
+            "-DOBS_STUDIO_SRC_DIR=$PWD/.deps/obs-studio-src" `
+            "-DOBS_WIN_LIB_DIR=$PWD/.deps/obs-win-libs" `
+            "-DULLC_CODEC_DIR=$PWD/.deps/ullc-codec" `
+            -DULLC_BUILD_TESTS=OFF `
+            -DULLC_BUILD_BENCH=OFF `
+            -DOBS_LANVID_BUILD_PLUGIN=ON `
+            -DOBS_LANVID_BUILD_PREVIEW=ON `
+            -DOBS_LANVID_ENABLE_SDK=ON `
+            -DOBS_LANVID_ENABLE_ULLC=ON `
+            "-DLANVID_SDK_DIR=$PWD/.deps/lanvid-sdk"
+          cmake --build build-win64 --parallel
           $env:PATH = "$PWD\.deps\qt6\bin;$PWD\.deps\lanvid-sdk\bin;$env:PATH"
-          ctest --test-dir build-win64 -C RelWithDebInfo --output-on-failure
+          ctest --test-dir build-win64 --output-on-failure
           $stage = "dist\obs-lanvid-v$env:V-Windows-x64"
-          New-Item -ItemType Directory -Force -Path "$stage\platforms" | Out-Null
-          Copy-Item "build-win64\RelWithDebInfo\lanvid_obs_ui_preview.exe" "$stage\"
-          Copy-Item ".deps\qt6\bin\Qt6Core.dll", ".deps\qt6\bin\Qt6Gui.dll", ".deps\qt6\bin\Qt6Widgets.dll" "$stage\"
+          New-Item -ItemType Directory -Force -Path "$stage\obs-lanvid\bin\64bit", "$stage\obs-lanvid\data", "$stage\ControlCenter\platforms" | Out-Null
+          Copy-Item "build-win64\obs-lanvid.dll" "$stage\obs-lanvid\bin\64bit\"
+          Copy-Item ".deps\lanvid-sdk\bin\lanvid_core.dll" "$stage\obs-lanvid\bin\64bit\"
+          Copy-Item -Recurse -Force "data\*" "$stage\obs-lanvid\data\"
+          Copy-Item "build-win64\lanvid_obs_ui_preview.exe" "$stage\ControlCenter\"
+          Copy-Item ".deps\qt6\bin\Qt6Core.dll", ".deps\qt6\bin\Qt6Gui.dll", ".deps\qt6\bin\Qt6Widgets.dll" "$stage\ControlCenter\"
+          Copy-Item ".deps\lanvid-sdk\bin\lanvid_core.dll" "$stage\ControlCenter\"
           if (Test-Path ".deps\qt6\plugins\platforms\qwindows.dll") {
-            Copy-Item ".deps\qt6\plugins\platforms\qwindows.dll" "$stage\platforms\"
+            Copy-Item ".deps\qt6\plugins\platforms\qwindows.dll" "$stage\ControlCenter\platforms\"
           }
+          @"
+          `$ErrorActionPreference = 'Stop'
+          `$dst = "`$env:ProgramData\obs-studio\plugins\obs-lanvid"
+          New-Item -ItemType Directory -Force -Path "`$dst\bin\64bit", "`$dst\data" | Out-Null
+          Copy-Item -Recurse -Force "`$PSScriptRoot\obs-lanvid\*" "`$dst\"
+          Write-Host "[OK] Installed obs-lanvid.dll + lanvid_core.dll to `$dst"
+          "@ | Set-Content -Path "$stage\Install_obs-lanvid.ps1" -Encoding UTF8
           Copy-Item "README.md" "$stage\"
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\obs-lanvid-v$env:V-Windows-x64.zip" -Force
       - uses: actions/upload-artifact@v4
@@ -229,6 +281,6 @@ jobs:
             ### Assets
             - **macOS (Apple Silicon):** `obs-lanvid-v${{ needs.version.outputs.v }}-macOS-arm64.pkg` (installer) & `.zip` (`obs-lanvid.plugin` + `Install_obs-lanvid.command`)
             - **Linux (x86_64):** `obs-lanvid-v${{ needs.version.outputs.v }}-Linux-x86_64.tar.gz` (`obs-lanvid.so` + `install.sh`)
-            - **Windows (x64):** `obs-lanvid-v${{ needs.version.outputs.v }}-Windows-x64.zip` (`lanvid_obs_ui_preview.exe` with live LanVid SDK v${{ needs.version.outputs.v }})
+            - **Windows (x64):** `obs-lanvid-v${{ needs.version.outputs.v }}-Windows-x64.zip` (`obs-lanvid.dll` + `lanvid_core.dll` + `Install_obs-lanvid.ps1` + standalone Control Center)
           fail_on_unmatched_files: true
           files: release-assets/*

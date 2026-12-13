@@ -74,6 +74,15 @@ constexpr const char* kPropStatus         = "stream_status";
 constexpr const char* kPropRefreshSlots   = "refresh_slots";
 constexpr const char* kPropOpenCC         = "open_control_center";
 
+// Studio Remote Camera Control properties (LVSP :5029)
+constexpr const char* kPropGroupCamCtrl   = "group_ullc_cam_ctrl";
+constexpr const char* kPropCamLens        = "ullc_cam_lens";        // -1=unchanged, 0=1x, 1=0.5x, 2=5x, 3=Front
+constexpr const char* kPropCamZoomX100    = "ullc_cam_zoom_x100";   // 50..600 (100 = 1.0x)
+constexpr const char* kPropCamAfMode      = "ullc_cam_af_mode";     // 0=unchanged, 1=Auto AF, 2=AF Lock
+constexpr const char* kPropCamAeLock      = "ullc_cam_ae_lock";     // -1=unchanged, 0=Auto AE, 1=AE Lock
+constexpr const char* kPropCamEvX10       = "ullc_cam_ev_x10";      // -32768=unchanged, -20..+20
+constexpr const char* kPropCamReset       = "ullc_cam_reset";
+
 // Backwards-compatible & advanced LVSP group properties
 constexpr const char* kPropGroupLegacy    = "group_legacy_lvsp";
 constexpr const char* kPropMode           = "receive_mode";
@@ -145,6 +154,17 @@ struct LanVidSourceData {
     std::atomic<uint32_t> ullc_canvas_h{1080};
     int mic_sync_ms = 45;
     uint64_t ullc_cfg_rev = 1;
+
+    // Remote Camera Control state (sent on explicit user modification or Reset button)
+    bool cam_ctrl_initialized = false;
+    int cam_lens = -1;
+    int cam_zoom_x100 = 100;
+    int cam_af_mode = 0;
+    int cam_ae_lock = -1;
+    int cam_ev_x10 = -32768;
+    bool cam_reset_pending = false;
+    uint64_t cam_ctrl_rev = 0;
+    uint32_t cam_ctrl_seq = 0;
 
     // Cache of last discovery run for instant property mapping
     std::vector<DiscoveredCamEntry> last_discovered;
@@ -574,6 +594,11 @@ std::string build_status_line(LanVidSourceData* d, int receive_mode, int slot_in
             role_str = "Shared Zero-Copy (:" + std::to_string(port) + ")";
         }
         std::string health_str;
+        if (st.wifi_link_grade == 2u) {
+            health_str += " | Wi-Fi Адапт. " + std::to_string(unsigned(st.wifi_rate_scale_pct)) + "%";
+        } else if (st.wifi_link_grade == 1u) {
+            health_str += " | Wi-Fi FEC";
+        }
         if (st.battery_pct <= 100u) {
             const bool low_bat = (st.battery_pct <= 15u && !st.battery_charging);
             health_str += low_bat ? " | ⚠️ Бат " : " | Бат ";
@@ -670,6 +695,7 @@ void update_property_visibility(obs_properties_t* props, obs_data_t* settings) {
     if (auto* p = obs_properties_get(props, kPropPreviewEco)) obs_property_set_visible(p, ullc_relevant);
     if (auto* p = obs_properties_get(props, kPropResolution)) obs_property_set_visible(p, ullc_relevant);
     if (auto* p = obs_properties_get(props, kPropFps)) obs_property_set_visible(p, ullc_relevant);
+    if (auto* p = obs_properties_get(props, kPropGroupCamCtrl)) obs_property_set_visible(p, ullc_relevant);
     if (auto* p = obs_properties_get(props, kPropGroupLegacy)) obs_property_set_visible(p, !ullc_relevant);
 }
 
@@ -749,6 +775,33 @@ bool on_force_idr(obs_properties_t* /*props*/, obs_property_t* /*p*/, void* data
     const int target_slot = (slot_idx >= 0) ? slot_idx : d->resolved_active_slot.load(std::memory_order_relaxed);
     global_backend().force_slot_idr(uint32_t(std::max(0, target_slot)));
     return false;
+}
+
+bool on_reset_remote_camera(obs_properties_t* /*props*/, obs_property_t* /*p*/, void* data) {
+    auto* d = static_cast<LanVidSourceData*>(data);
+    if (!d) return false;
+    {
+        std::lock_guard<std::mutex> lk(d->cfg_mu);
+        d->cam_lens = 0;
+        d->cam_zoom_x100 = 100;
+        d->cam_af_mode = 1;
+        d->cam_ae_lock = 0;
+        d->cam_ev_x10 = 0;
+        d->cam_reset_pending = true;
+        ++d->cam_ctrl_rev;
+    }
+    if (d->source) {
+        obs_data_t* s = obs_source_get_settings(d->source);
+        if (s) {
+            obs_data_set_int(s, kPropCamLens, -1);
+            obs_data_set_int(s, kPropCamZoomX100, 100);
+            obs_data_set_int(s, kPropCamAfMode, 0);
+            obs_data_set_int(s, kPropCamAeLock, -1);
+            obs_data_set_int(s, kPropCamEvX10, -32768);
+            obs_data_release(s);
+        }
+    }
+    return true;
 }
 
 bool on_save_screenshot(obs_properties_t* /*props*/, obs_property_t* /*p*/, void* data) {
@@ -841,6 +894,11 @@ void src_get_defaults(obs_data_t* settings) {
     obs_data_set_default_bool(settings, kPropAudioEnable, true);
     obs_data_set_default_int(settings, kPropMicSyncMs, 45);      // +45 ms Lip-Sync default for ULLC
     obs_data_set_default_int(settings, kPropSyncDelay, 0);       // Gate M6.1: no multicam alignment delay
+    obs_data_set_default_int(settings, kPropCamLens, -1);
+    obs_data_set_default_int(settings, kPropCamZoomX100, 100);
+    obs_data_set_default_int(settings, kPropCamAfMode, 0);
+    obs_data_set_default_int(settings, kPropCamAeLock, -1);
+    obs_data_set_default_int(settings, kPropCamEvX10, -32768);
 
     // Legacy LVSP defaults
     obs_data_set_default_int(settings, kPropMode, 0);
@@ -946,6 +1004,33 @@ void src_update(void* data, obs_data_t* settings) {
         d->ullc_canvas_h.store((new_res == 1) ? 720u : 1080u, std::memory_order_relaxed);
         d->mic_sync_ms = mic_sync_ms;
         proto = new_proto;
+
+        const int new_cam_lens = int(obs_data_get_int(settings, kPropCamLens));
+        const int new_cam_zoom = std::clamp(int(obs_data_get_int(settings, kPropCamZoomX100)), 50, 600);
+        const int new_cam_af   = int(obs_data_get_int(settings, kPropCamAfMode));
+        const int new_cam_ae   = int(obs_data_get_int(settings, kPropCamAeLock));
+        const int new_cam_ev   = int(obs_data_get_int(settings, kPropCamEvX10));
+        if (!d->cam_ctrl_initialized) {
+            d->cam_ctrl_initialized = true;
+            d->cam_lens = new_cam_lens;
+            d->cam_zoom_x100 = new_cam_zoom;
+            d->cam_af_mode = new_cam_af;
+            d->cam_ae_lock = new_cam_ae;
+            d->cam_ev_x10 = new_cam_ev;
+            if (new_cam_lens >= 0 || new_cam_af > 0 || new_cam_ae >= 0 ||
+                (new_cam_ev >= -30 && new_cam_ev <= 30) || new_cam_zoom != 100) {
+                ++d->cam_ctrl_rev;
+            }
+        } else if (new_cam_lens != d->cam_lens || new_cam_zoom != d->cam_zoom_x100 ||
+                   new_cam_af != d->cam_af_mode || new_cam_ae != d->cam_ae_lock ||
+                   new_cam_ev != d->cam_ev_x10) {
+            d->cam_lens = new_cam_lens;
+            d->cam_zoom_x100 = new_cam_zoom;
+            d->cam_af_mode = new_cam_af;
+            d->cam_ae_lock = new_cam_ae;
+            d->cam_ev_x10 = new_cam_ev;
+            ++d->cam_ctrl_rev;
+        }
 
         const int new_mode = int(obs_data_get_int(settings, kPropMode));
         const std::string new_bind = obs_data_get_string(settings, kPropBindIp);
@@ -1092,6 +1177,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
         bool sent_lvsp_start = false;
         bool prev_was_primary = false;
         uint64_t applied_reconfig_rev = 0;
+        uint64_t applied_cam_ctrl_rev = 0;
         uint32_t tel_key = 0xFFFFFFFFu, tel_w = 0u, tel_h = 0u;
         uint64_t tel_last_ns = 0;
         uint64_t tel_pcm_frames = 0;  // 48 kHz camera-microphone frames handed to OBS
@@ -1430,6 +1516,52 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                     sent_lvsp_start = false;
                                     d->ullc_engine.notify_lvsp_connected(false);
                                 }
+                            }
+                        }
+
+                        // Studio Remote Camera Control (works in both Primary and Secondary Zero-Copy modes!)
+                        uint64_t want_cam_rev = 0;
+                        LV_UllcCameraCtrlCmd ccmd{};
+                        lv_ullc_camera_ctrl_init(&ccmd);
+                        bool has_cam_cmd = false;
+                        {
+                            std::lock_guard<std::mutex> lk(d->cfg_mu);
+                            want_cam_rev = d->cam_ctrl_rev;
+                            if (want_cam_rev != applied_cam_ctrl_rev && !resolved_ip.empty() && running_stream_id != 0) {
+                                ccmd.stream_id = running_stream_id;
+                                ccmd.ctrl_seq  = ++d->cam_ctrl_seq;
+                                if (d->cam_reset_pending) {
+                                    ccmd.flags = LV_ULLC_CAM_FLAG_RESET_AUTO;
+                                    d->cam_reset_pending = false;
+                                } else {
+                                    if (d->cam_lens >= 0 && d->cam_lens <= 3) ccmd.lens = uint8_t(d->cam_lens);
+                                    if (d->cam_zoom_x100 >= 50 && d->cam_zoom_x100 <= 600) {
+                                        ccmd.zoom_x100 = uint16_t(d->cam_zoom_x100);
+                                    }
+                                    if (d->cam_af_mode >= 1 && d->cam_af_mode <= 2) {
+                                        ccmd.af_mode = uint8_t(d->cam_af_mode);
+                                    }
+                                    if (d->cam_ae_lock == 0 || d->cam_ae_lock == 1) {
+                                        ccmd.ae_lock = uint8_t(d->cam_ae_lock);
+                                    }
+                                    if (d->cam_ev_x10 >= -30 && d->cam_ev_x10 <= 30) {
+                                        ccmd.ev_x10 = int16_t(d->cam_ev_x10);
+                                    }
+                                }
+                                has_cam_cmd = true;
+                            }
+                        }
+                        if (has_cam_cmd) {
+                            int crc = -1;
+                            if (lvsp_client && sent_lvsp_start) {
+                                crc = lv_ullc_pc_client_send_camera_ctrl(lvsp_client, &ccmd);
+                            }
+                            if (crc != 0) {
+                                crc = lv_ullc_pc_client_send_camera_ctrl_direct(
+                                    resolved_ip.c_str(), resolved_lvsp_port ? resolved_lvsp_port : 5029u, &ccmd, 250);
+                            }
+                            if (crc == 0) {
+                                applied_cam_ctrl_rev = want_cam_rev;
                             }
                         }
 
@@ -1942,6 +2074,53 @@ obs_properties_t* src_get_properties(void* data) {
     obs_properties_add_bool(props, kPropAutoTally, obs_module_text("LanVid.Source.AutoTally"));
     obs_properties_add_button2(props, kPropOpenCC, obs_module_text("LanVid.Source.OpenControlCenter"),
                                on_open_control_center, d);
+
+    // 8. Studio Remote Camera Control over LVSP (:5029)
+    obs_properties_t* cam_grp = obs_properties_create();
+    obs_property_t* c_lens = obs_properties_add_list(
+        cam_grp, kPropCamLens, obs_module_text("LanVid.Source.CamCtrl.Lens"),
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(c_lens, obs_module_text("LanVid.Source.CamCtrl.Unchanged"), -1);
+    obs_property_list_add_int(c_lens, "0.5× (Ultra-Wide)", 1);
+    obs_property_list_add_int(c_lens, "1× (Wide)", 0);
+    obs_property_list_add_int(c_lens, "5× (Tele)", 2);
+    obs_property_list_add_int(c_lens, "Front", 3);
+
+    obs_properties_add_int_slider(cam_grp, kPropCamZoomX100,
+                                  obs_module_text("LanVid.Source.CamCtrl.Zoom"), 50, 600, 10);
+
+    obs_property_t* c_af = obs_properties_add_list(
+        cam_grp, kPropCamAfMode, obs_module_text("LanVid.Source.CamCtrl.Af"),
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(c_af, obs_module_text("LanVid.Source.CamCtrl.Unchanged"), 0);
+    obs_property_list_add_int(c_af, obs_module_text("LanVid.Source.CamCtrl.AfAuto"), 1);
+    obs_property_list_add_int(c_af, "AF Lock", 2);
+
+    obs_property_t* c_ae = obs_properties_add_list(
+        cam_grp, kPropCamAeLock, obs_module_text("LanVid.Source.CamCtrl.Ae"),
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(c_ae, obs_module_text("LanVid.Source.CamCtrl.Unchanged"), -1);
+    obs_property_list_add_int(c_ae, obs_module_text("LanVid.Source.CamCtrl.AeAuto"), 0);
+    obs_property_list_add_int(c_ae, "AE Lock", 1);
+
+    obs_property_t* c_ev = obs_properties_add_list(
+        cam_grp, kPropCamEvX10, obs_module_text("LanVid.Source.CamCtrl.Ev"),
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(c_ev, obs_module_text("LanVid.Source.CamCtrl.Unchanged"), -32768);
+    obs_property_list_add_int(c_ev, "-2.0 EV", -20);
+    obs_property_list_add_int(c_ev, "-1.5 EV", -15);
+    obs_property_list_add_int(c_ev, "-1.0 EV", -10);
+    obs_property_list_add_int(c_ev, "-0.5 EV", -5);
+    obs_property_list_add_int(c_ev, "0.0 EV", 0);
+    obs_property_list_add_int(c_ev, "+0.5 EV", 5);
+    obs_property_list_add_int(c_ev, "+1.0 EV", 10);
+    obs_property_list_add_int(c_ev, "+1.5 EV", 15);
+    obs_property_list_add_int(c_ev, "+2.0 EV", 20);
+
+    obs_properties_add_button2(cam_grp, kPropCamReset, obs_module_text("LanVid.Source.CamCtrl.Reset"),
+                               on_reset_remote_camera, d);
+    obs_properties_add_group(props, kPropGroupCamCtrl, obs_module_text("LanVid.Source.Group.CamCtrl"),
+                             OBS_GROUP_NORMAL, cam_grp);
 
     // Collapsible Advanced LVSP Multi-Cam / Direct UDP settings (hidden in ULLC mode)
     obs_properties_t* leg_grp = obs_properties_create();
