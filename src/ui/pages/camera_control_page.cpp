@@ -180,7 +180,7 @@ CameraControlPage::CameraControlPage(ILanVidBackend& backend, QWidget* parent)
     sync_codec_->addItem("H.265 / HEVC", int(CodecType::H265));
 
     sync_bitrate_kbps_ = new QSpinBox(sync_card);
-    sync_bitrate_kbps_->setRange(5000, 150000);
+    sync_bitrate_kbps_->setRange(3000, 150000);
     sync_bitrate_kbps_->setSingleStep(1000);
     sync_bitrate_kbps_->setSuffix(" kbps");
 

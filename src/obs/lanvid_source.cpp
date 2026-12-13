@@ -61,9 +61,10 @@ constexpr const char* kPropSavedHasUllc   = "saved_camera_has_ullc";
 constexpr const char* kPropSavedOs        = "saved_camera_os";
 
 constexpr const char* kPropProtocol       = "protocol_codec";      // 0=Auto, 1=ULLC, 2=HEVC, 3=H.264
-constexpr const char* kPropOnAirKbps      = "ullc_on_air_kbps";    // 25000, 35000, 50000, 65000
+constexpr const char* kPropOnAirKbps      = "ullc_on_air_kbps";    // 6000 .. 65000 kbps
 constexpr const char* kPropPreviewEco     = "ullc_preview_eco";    // bool (12 Mbps + Quasi-TDMA)
-constexpr const char* kPropResolution     = "ullc_resolution";     // 0=1080p60, 1=720p60
+constexpr const char* kPropResolution     = "ullc_resolution";     // 0=1080p, 1=720p
+constexpr const char* kPropFps            = "ullc_fps";            // 0=Auto (Camera), 24, 25, 30, 50, 60
 constexpr const char* kPropSignalLoss     = "signal_loss_mode";    // 0=Hold Clean, 2=Transparent Black, 1=Standby Card
 constexpr const char* kPropAudioEnable    = "audio_enable";
 constexpr const char* kPropMicSyncMs      = "mic_sync_offset_ms";  // -100 .. +150 ms
@@ -138,7 +139,8 @@ struct LanVidSourceData {
     int protocol_codec = 0;       // 0=Auto, 1=ULLC, 2=HEVC, 3=H.264
     uint32_t on_air_kbps = 40000;
     bool preview_eco = false;
-    int ullc_resolution = 0;      // 0=1080p60, 1=720p60
+    int ullc_resolution = 0;      // 0=1080p, 1=720p
+    int ullc_fps = 0;             // 0=Auto (Camera), 24, 25, 30, 50, 60
     std::atomic<uint32_t> ullc_canvas_w{1920};
     std::atomic<uint32_t> ullc_canvas_h{1080};
     int mic_sync_ms = 45;
@@ -667,6 +669,7 @@ void update_property_visibility(obs_properties_t* props, obs_data_t* settings) {
     if (auto* p = obs_properties_get(props, kPropOnAirKbps)) obs_property_set_visible(p, ullc_relevant);
     if (auto* p = obs_properties_get(props, kPropPreviewEco)) obs_property_set_visible(p, ullc_relevant);
     if (auto* p = obs_properties_get(props, kPropResolution)) obs_property_set_visible(p, ullc_relevant);
+    if (auto* p = obs_properties_get(props, kPropFps)) obs_property_set_visible(p, ullc_relevant);
     if (auto* p = obs_properties_get(props, kPropGroupLegacy)) obs_property_set_visible(p, !ullc_relevant);
 }
 
@@ -831,8 +834,9 @@ void src_get_defaults(obs_data_t* settings) {
 
     obs_data_set_default_int(settings, kPropProtocol, 0);        // Auto (ULLC v12.2 when supported)
     obs_data_set_default_int(settings, kPropOnAirKbps, 40000);   // 40 Mbps Studio HQ default (0 Wi-Fi bursts alongside NDI)
-    obs_data_set_default_bool(settings, kPropPreviewEco, false); // Full 60 fps + L2 quality always by default!
-    obs_data_set_default_int(settings, kPropResolution, 0);      // 1920x1080 @ 60 fps
+    obs_data_set_default_bool(settings, kPropPreviewEco, false); // Full L0+L1+L2 quality always by default!
+    obs_data_set_default_int(settings, kPropResolution, 0);      // 1920x1080 (Full HD)
+    obs_data_set_default_int(settings, kPropFps, 0);             // 0 = Auto (respects camera's 24..60 fps selection)
     obs_data_set_default_int(settings, kPropSignalLoss, 0);      // Hold Last Clean Frame
     obs_data_set_default_bool(settings, kPropAudioEnable, true);
     obs_data_set_default_int(settings, kPropMicSyncMs, 45);      // +45 ms Lip-Sync default for ULLC
@@ -880,9 +884,13 @@ void src_update(void* data, obs_data_t* settings) {
         const std::string new_cam_sel = obs_data_get_string(settings, kPropCameraSelect);
         const std::string new_manual_ip = obs_data_get_string(settings, kPropManualIp);
         const int new_proto = int(obs_data_get_int(settings, kPropProtocol));
-        const uint32_t new_on_air = uint32_t(std::clamp<long long>(obs_data_get_int(settings, kPropOnAirKbps), 10000, 80000));
+        const uint32_t new_on_air = uint32_t(std::clamp<long long>(obs_data_get_int(settings, kPropOnAirKbps), 3000, 80000));
         const bool new_pvw_eco = obs_data_get_bool(settings, kPropPreviewEco);
         const int new_res = int(obs_data_get_int(settings, kPropResolution));
+        int new_fps = int(obs_data_get_int(settings, kPropFps));
+        if (new_fps != 0 && new_fps != 24 && new_fps != 25 && new_fps != 30 && new_fps != 50 && new_fps != 60) {
+            new_fps = 0;
+        }
         mic_sync_ms = std::clamp(int(obs_data_get_int(settings, kPropMicSyncMs)), -100, 150);
 
         std::string s_uuid = obs_data_get_string(settings, kPropSavedUuid);
@@ -917,7 +925,7 @@ void src_update(void* data, obs_data_t* settings) {
         if (new_cam_sel != d->camera_select || new_manual_ip != d->manual_ip ||
             s_uuid != d->saved_uuid || new_proto != d->protocol_codec ||
             new_on_air != d->on_air_kbps || new_pvw_eco != d->preview_eco ||
-            new_res != d->ullc_resolution) {
+            new_res != d->ullc_resolution || new_fps != d->ullc_fps) {
             ++d->ullc_cfg_rev;
         }
 
@@ -933,6 +941,7 @@ void src_update(void* data, obs_data_t* settings) {
         d->on_air_kbps = new_on_air;
         d->preview_eco = new_pvw_eco;
         d->ullc_resolution = new_res;
+        d->ullc_fps = new_fps;
         d->ullc_canvas_w.store((new_res == 1) ? 1280u : 1920u, std::memory_order_relaxed);
         d->ullc_canvas_h.store((new_res == 1) ? 720u : 1080u, std::memory_order_relaxed);
         d->mic_sync_ms = mic_sync_ms;
@@ -1120,7 +1129,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
 #endif
 
         while (!d->stop.load(std::memory_order_acquire)) {
-            int mode = 0, slot_cfg = -1, loss_mode = 0, proto = 0, ullc_res = 0;
+            int mode = 0, slot_cfg = -1, loss_mode = 0, proto = 0, ullc_res = 0, ullc_fps = 0;
             bool audio_en = true, pvw_eco = true, saved_has_ullc = true;
             uint32_t on_air_kbps = 35000;
             uint64_t cfg_rev = 0;
@@ -1134,6 +1143,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                 audio_en = d->audio_enable;
                 proto = d->protocol_codec;
                 ullc_res = d->ullc_resolution;
+                ullc_fps = d->ullc_fps;
                 on_air_kbps = d->on_air_kbps;
                 pvw_eco = d->preview_eco;
                 cfg_rev = d->ullc_cfg_rev;
@@ -1322,9 +1332,9 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                         scmd.rx_intercom_port = global_backend().settings().tally_intercom.bind_port;
                                         scmd.width = (ullc_res == 1) ? 1280u : 1920u;
                                         scmd.height = (ullc_res == 1) ? 720u : 1080u;
-                                        scmd.fps = 60u;
+                                        scmd.fps = uint32_t(ullc_fps);
                                         scmd.on_air_kbps = on_air_kbps;
-                                        scmd.preview_kbps = pvw_eco ? 25000u : on_air_kbps;
+                                        scmd.preview_kbps = pvw_eco ? std::min<uint32_t>(on_air_kbps, 12000u) : on_air_kbps;
                                         scmd.auto_tally_bitrate = pvw_eco ? 1u : 0u;
                                         scmd.initial_tally = d->tally_state.load(std::memory_order_relaxed);
 
@@ -1363,15 +1373,15 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                 }
                             }
 
-                            // Hot bitrate / resolution reconfigure without restarting ULLC
+                            // Hot bitrate / resolution / FPS reconfigure without restarting ULLC
                             if (lvsp_client && sent_lvsp_start && cfg_rev != applied_reconfig_rev) {
                                 LV_UllcReconfigCmd rcmd{};
                                 rcmd.stream_id = running_stream_id;
                                 rcmd.width = (ullc_res == 1) ? 1280u : 1920u;
                                 rcmd.height = (ullc_res == 1) ? 720u : 1080u;
-                                rcmd.fps = 60u;
+                                rcmd.fps = uint32_t(ullc_fps);
                                 rcmd.on_air_kbps = on_air_kbps;
-                                rcmd.preview_kbps = pvw_eco ? 25000u : on_air_kbps;
+                                rcmd.preview_kbps = pvw_eco ? std::min<uint32_t>(on_air_kbps, 12000u) : on_air_kbps;
                                 rcmd.auto_tally_bitrate = pvw_eco ? 1u : 0u;
                                 if (lv_ullc_pc_client_send_reconfig(lvsp_client, &rcmd) == 0) {
                                     applied_reconfig_rev = cfg_rev;
@@ -1563,7 +1573,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                 d->using_ullc_path.store(false, std::memory_order_release);
             }
 #else
-            (void)proto; (void)ullc_res; (void)on_air_kbps; (void)pvw_eco; (void)cfg_rev;
+            (void)proto; (void)ullc_res; (void)ullc_fps; (void)on_air_kbps; (void)pvw_eco; (void)cfg_rev;
             (void)cam_sel; (void)manual_ip; (void)s_uuid; (void)s_ip; (void)s_lvsp_port; (void)saved_has_ullc;
             d->using_ullc_path.store(false, std::memory_order_relaxed);
 #endif
@@ -1877,6 +1887,9 @@ obs_properties_t* src_get_properties(void* data) {
     obs_property_t* br = obs_properties_add_list(
         props, kPropOnAirKbps, obs_module_text("LanVid.Source.OnAirBitrate"),
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(br, "6 Мбіт/с (Економ Wi-Fi)", 6000);
+    obs_property_list_add_int(br, "10 Мбіт/с (Легкий Wi-Fi)", 10000);
+    obs_property_list_add_int(br, "15 Мбіт/с (Стандарт Wi-Fi)", 15000);
     obs_property_list_add_int(br, "25 Мбіт/с", 25000);
     obs_property_list_add_int(br, "35 Мбіт/с", 35000);
     obs_property_list_add_int(br, "40 Мбіт/с (Студія HQ — рекомендовано)", 40000);
@@ -1885,12 +1898,22 @@ obs_properties_t* src_get_properties(void* data) {
     obs_property_list_add_int(br, "65 Мбіт/с", 65000);
     obs_properties_add_bool(props, kPropPreviewEco, obs_module_text("LanVid.Source.PreviewEco"));
 
-    // 4. Resolution
+    // 4. Resolution & Frame Rate (24 / 25 / 30 / 50 / 60 FPS)
     obs_property_t* res = obs_properties_add_list(
         props, kPropResolution, obs_module_text("LanVid.Source.Resolution"),
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-    obs_property_list_add_int(res, "1920×1080 @ 60 fps", 0);
-    obs_property_list_add_int(res, "1280×720 @ 60 fps", 1);
+    obs_property_list_add_int(res, "1920×1080 (Full HD)", 0);
+    obs_property_list_add_int(res, "1280×720 (HD)", 1);
+
+    obs_property_t* fps_prop = obs_properties_add_list(
+        props, kPropFps, obs_module_text("LanVid.Source.Fps"),
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(fps_prop, obs_module_text("LanVid.Source.Fps.Auto"), 0);
+    obs_property_list_add_int(fps_prop, "24 fps", 24);
+    obs_property_list_add_int(fps_prop, "25 fps", 25);
+    obs_property_list_add_int(fps_prop, "30 fps", 30);
+    obs_property_list_add_int(fps_prop, "50 fps", 50);
+    obs_property_list_add_int(fps_prop, "60 fps", 60);
 
     // 5. On Signal Loss
     obs_property_t* loss = obs_properties_add_list(
