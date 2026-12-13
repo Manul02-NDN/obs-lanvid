@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <QDir>
+#include <QEvent>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -169,10 +170,12 @@ MultiCamPage::MultiCamPage(ILanVidBackend& backend, QWidget* parent)
     col1->addRow(L("Мітка слота:", "Slot Label:"), insp_label_);
     col1->addRow(L("Закріплений IP:", "Pinned IP:"), pin_row);
     col1->addRow(L("UDP Релей:", "UDP Relay:"), relay_row);
-    col1->addRow(L("Формат пікселів:", "Pixel Format:"), insp_pixfmt_);
+    // Pixel format / frame timeout / decode threads are not consumed by the Multi-Cam hub backend:
+    // keep the values for settings round-trip but never show (or restart the hub for) dead controls.
+    insp_pixfmt_->setVisible(false);
+    insp_timeout_ms_->setVisible(false);
+    insp_threads_->setVisible(false);
     col1->addRow(L("Маскування втрат:", "Concealment:"), insp_conceal_);
-    col1->addRow(L("Таймаут кадру:", "Frame Timeout:"), insp_timeout_ms_);
-    col1->addRow(L("Потоки декодування:", "Decode Threads:"), insp_threads_);
 
     // Col 2: VideoPlayoutBuffer & Stereo Audio
     auto* col2 = new QFormLayout();
@@ -304,9 +307,6 @@ MultiCamPage::MultiCamPage(ILanVidBackend& backend, QWidget* parent)
         backend_.set_slot_concealment(uint32_t(selected_slot_),
                                       ConcealmentMode(insp_conceal_->currentData().toInt()));
     });
-    connect(insp_pixfmt_, &QComboBox::currentIndexChanged, this, [this]() { applyHubConfig(); });
-    connect(insp_timeout_ms_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this]() { applyHubConfig(); });
-    connect(insp_threads_, qOverload<int>(&QSpinBox::valueChanged), this, [this]() { applyHubConfig(); });
 
     loadFromSettings();
     refresh();
@@ -324,6 +324,7 @@ void MultiCamPage::loadFromSettings() {
     insp_threads_->setValue(cfg.default_decode_threads);
     loading_ = false;
     rebuildGrid(cfg.max_slots);
+    selectSlot(selected_slot_);
 }
 
 void MultiCamPage::applyHubConfig() {
@@ -356,6 +357,8 @@ void MultiCamPage::rebuildGrid(size_t count) {
         SlotCardUi ui;
         ui.slot_index = uint32_t(i);
         ui.frame = make_card(grid_host_);
+        ui.frame->setCursor(Qt::PointingHandCursor);
+        ui.frame->installEventFilter(this);
         auto* lay = qobject_cast<QVBoxLayout*>(ui.frame->layout());
         lay->setSpacing(6);
 
@@ -434,6 +437,18 @@ void MultiCamPage::rebuildGrid(size_t count) {
         grid_layout_->addWidget(ui.frame, int(i) / cols, int(i) % cols);
         cards_.push_back(ui);
     }
+}
+
+bool MultiCamPage::eventFilter(QObject* watched, QEvent* event) {
+    if (event && event->type() == QEvent::MouseButtonPress) {
+        for (const auto& c : cards_) {
+            if (c.frame == watched) {
+                selectSlot(int(c.slot_index));
+                break;
+            }
+        }
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 void MultiCamPage::selectSlot(int slot_idx) {

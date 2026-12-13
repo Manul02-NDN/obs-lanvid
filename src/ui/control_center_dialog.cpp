@@ -6,6 +6,7 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLineEdit>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include "core/lanvid_i18n.hpp"
@@ -43,7 +44,11 @@ ControlCenterDialog::ControlCenterDialog(ILanVidBackend& backend, bool dark_them
 void ControlCenterDialog::buildUi() {
     if (layout()) {
         while (auto* item = layout()->takeAt(0)) {
-            if (item->widget()) delete item->widget();
+            // deleteLater: the language combo that triggered the rebuild is still on the call stack.
+            if (auto* w = item->widget()) {
+                w->hide();
+                w->deleteLater();
+            }
             delete item;
         }
         delete layout();
@@ -201,7 +206,8 @@ void ControlCenterDialog::buildUi() {
         auto cfg = backend_.settings().network;
         cfg.ui_language = pref;
         backend_.set_network_config(cfg);
-        rebuildForLanguage();
+        // Defer: rebuilding synchronously would destroy lang_combo_ inside its own signal (use-after-free).
+        QTimer::singleShot(0, this, [this]() { rebuildForLanguage(); });
     });
 
     connect(theme_btn_, &QPushButton::clicked, this, [this]() {

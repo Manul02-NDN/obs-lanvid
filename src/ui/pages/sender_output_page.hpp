@@ -27,6 +27,7 @@ public:
 
 private:
     SenderChannelConfig gatherConfig() const;
+    void saveChannelConfig();
     void updateCodecVisibility();
     void pushLiveChanges();
 

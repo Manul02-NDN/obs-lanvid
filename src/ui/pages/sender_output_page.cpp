@@ -248,6 +248,7 @@ SenderChannelEditor::SenderChannelEditor(ILanVidBackend& backend, bool is_previe
 
     row2->addWidget(tr_card, 1);
     row2->addWidget(aud_card, 1);
+    aud_card->setVisible(!is_preview_);  // OBS Preview TX is video-only
     root->addLayout(row2);
     root->addStretch();
 
@@ -269,6 +270,7 @@ SenderChannelEditor::SenderChannelEditor(ILanVidBackend& backend, bool is_previe
         if (parts.size() == 2) {
             dest_ip_->setText(parts[0]);
             dest_port_->setValue(parts[1].toInt());
+            saveChannelConfig();
         }
     });
     auto push_extra_dsts = [this]() {
@@ -279,6 +281,7 @@ SenderChannelEditor::SenderChannelEditor(ILanVidBackend& backend, bool is_previe
             if (!t.isEmpty()) targets.push_back(t.toStdString());
         }
         backend_.set_sender_extra_destinations(is_preview_, targets);
+        saveChannelConfig();
     };
     connect(add_fanout_btn, &QPushButton::clicked, this, [this, push_extra_dsts]() {
         const QString data = lan_peer_combo_->currentData().toString().trimmed();
@@ -290,12 +293,36 @@ SenderChannelEditor::SenderChannelEditor(ILanVidBackend& backend, bool is_previe
         push_extra_dsts();
     });
     connect(apply_extra_btn, &QPushButton::clicked, this, push_extra_dsts);
-    connect(codec_combo_, &QComboBox::currentIndexChanged, this, [this]() { updateCodecVisibility(); });
+    connect(dest_ip_, &QLineEdit::editingFinished, this, [this]() { saveChannelConfig(); });
+    connect(dest_port_, qOverload<int>(&QSpinBox::valueChanged), this, [this]() { saveChannelConfig(); });
+    connect(extra_dsts_edit_, &QLineEdit::editingFinished, this, push_extra_dsts);
+    connect(primary_nic_, &QComboBox::currentIndexChanged, this, [this]() { saveChannelConfig(); });
+    connect(secondary_nic_, &QComboBox::currentIndexChanged, this, [this]() { saveChannelConfig(); });
+    connect(codec_combo_, &QComboBox::currentIndexChanged, this, [this]() {
+        updateCodecVisibility();
+        saveChannelConfig();
+    });
     connect(match_obs_chk_, &QCheckBox::toggled, this, [this](bool match) {
         width_spin_->setEnabled(!match);
         height_spin_->setEnabled(!match);
         fps_spin_->setEnabled(!match);
+        saveChannelConfig();
     });
+    connect(width_spin_, qOverload<int>(&QSpinBox::valueChanged), this, [this]() { saveChannelConfig(); });
+    connect(height_spin_, qOverload<int>(&QSpinBox::valueChanged), this, [this]() { saveChannelConfig(); });
+    connect(fps_spin_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this]() { saveChannelConfig(); });
+    connect(input_fmt_combo_, &QComboBox::currentIndexChanged, this, [this]() { saveChannelConfig(); });
+    connect(chroma_combo_, &QComboBox::currentIndexChanged, this, [this]() { saveChannelConfig(); });
+    connect(slice_h_combo_, &QComboBox::currentIndexChanged, this, [this]() { saveChannelConfig(); });
+    connect(keyint_spin_, qOverload<int>(&QSpinBox::valueChanged), this, [this]() { saveChannelConfig(); });
+    connect(mtu_spin_, qOverload<int>(&QSpinBox::valueChanged), this, [this]() { saveChannelConfig(); });
+    connect(crc_chk_, &QCheckBox::toggled, this, [this]() { saveChannelConfig(); });
+    connect(pace_spin_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this]() { saveChannelConfig(); });
+    connect(threads_spin_, qOverload<int>(&QSpinBox::valueChanged), this, [this]() { saveChannelConfig(); });
+    connect(audio_en_chk_, &QCheckBox::toggled, this, [this]() { saveChannelConfig(); });
+    connect(audio_track_combo_, &QComboBox::currentIndexChanged, this, [this]() { saveChannelConfig(); });
+    connect(audio_ch_combo_, &QComboBox::currentIndexChanged, this, [this]() { saveChannelConfig(); });
+    connect(audio_fmt_combo_, &QComboBox::currentIndexChanged, this, [this]() { saveChannelConfig(); });
     connect(quality_slider_, &QSlider::valueChanged, this, [this](int v) {
         quality_val_->setText(QString::number(v));
         pushLiveChanges();
@@ -386,6 +413,7 @@ void SenderChannelEditor::loadFromSettings() {
 void SenderChannelEditor::setDestination(const QString& ip, uint16_t port) {
     dest_ip_->setText(ip);
     dest_port_->setValue(port);
+    saveChannelConfig();
 }
 
 SenderChannelConfig SenderChannelEditor::gatherConfig() const {
@@ -435,8 +463,14 @@ void SenderChannelEditor::updateCodecVisibility() {
     set_badge_role(hw_badge_, is_dct ? "info" : "hw");
 }
 
+void SenderChannelEditor::saveChannelConfig() {
+    if (loading_) return;
+    backend_.set_sender_config(is_preview_, gatherConfig());
+}
+
 void SenderChannelEditor::pushLiveChanges() {
     if (loading_) return;
+    saveChannelConfig();
     backend_.update_sender_live(is_preview_, quality_slider_->value(), uint32_t(bitrate_spin_->value()),
                                 fec_spin_->value(), aimd_chk_->isChecked(),
                                 q_min_spin_->value(), q_max_spin_->value());

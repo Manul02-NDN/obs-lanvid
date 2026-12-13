@@ -187,6 +187,13 @@ void TelemetrySystemPage::refresh() {
         }
         const int idx = stream_selector_->findData(prev_key);
         if (idx >= 0) stream_selector_->setCurrentIndex(idx);
+    } else {
+        for (int i = 0; i < int(streams.size()); ++i) {
+            const QString nm = QString::fromStdString(streams[size_t(i)].display_name);
+            if (stream_selector_->itemText(i) != nm) {
+                stream_selector_->setItemText(i, nm);
+            }
+        }
     }
 
     const QString cur_key = stream_selector_->currentData().toString();

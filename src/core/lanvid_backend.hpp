@@ -528,6 +528,7 @@ public:
     virtual void update_sender_live(bool is_preview, int quality, uint32_t bitrate_kbps,
                                     int fec_group_size, bool aimd_enabled, int q_min, int q_max) = 0;
     virtual void force_sender_keyframe(bool is_preview) = 0;
+    virtual void set_sender_config(bool /*is_preview*/, const SenderChannelConfig& /*cfg*/) {}
     virtual void set_sender_extra_destinations(bool /*is_preview*/,
                                                const std::vector<std::string>& /*targets*/) {}
 

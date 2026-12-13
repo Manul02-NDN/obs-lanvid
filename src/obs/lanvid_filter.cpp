@@ -87,8 +87,15 @@ bool on_filter_force_idr(obs_properties_t* /*props*/, obs_property_t* /*p*/, voi
 #else
     (void)d;
 #endif
-    global_backend().force_sender_keyframe(false);
+    // Filter output is not running: do nothing (never force an IDR on the unrelated main Program TX).
     return false;
+}
+
+bool on_filter_aimd_changed(obs_properties_t* props, obs_property_t* /*p*/, obs_data_t* settings) {
+    const bool aimd = obs_data_get_bool(settings, kFltAimd);
+    obs_property_set_visible(obs_properties_get(props, kFltQMin), aimd);
+    obs_property_set_visible(obs_properties_get(props, kFltQMax), aimd);
+    return true;
 }
 
 const char* flt_get_name(void* /*unused*/) {
@@ -270,7 +277,8 @@ obs_properties_t* flt_get_properties(void* data) {
 
     obs_properties_add_int(props, kFltBitrate, obs_module_text("LanVid.Filter.BitrateKbps"), 250, 150000, 500);
     obs_properties_add_int(props, kFltKeyInt, obs_module_text("LanVid.Filter.KeyframeInterval"), 1, 600, 1);
-    obs_properties_add_bool(props, kFltAimd, obs_module_text("LanVid.Filter.AimdEnable"));
+    obs_property_t* aimd_p = obs_properties_add_bool(props, kFltAimd, obs_module_text("LanVid.Filter.AimdEnable"));
+    obs_property_set_modified_callback(aimd_p, on_filter_aimd_changed);
     obs_properties_add_int(props, kFltQMin, obs_module_text("LanVid.Filter.QMin"), 1, 100, 1);
     obs_properties_add_int(props, kFltQMax, obs_module_text("LanVid.Filter.QMax"), 1, 100, 1);
     obs_properties_add_int_slider(props, kFltFec, obs_module_text("LanVid.Filter.FecGroup"), 0, 16, 1);
@@ -278,7 +286,7 @@ obs_properties_t* flt_get_properties(void* data) {
     obs_properties_add_bool(props, kFltCrc, obs_module_text("LanVid.Filter.EnableCrc"));
     obs_properties_add_float(props, kFltPace, obs_module_text("LanVid.Filter.PaceMbps"), 0.0, 2000.0, 1.0);
     obs_properties_add_int(props, kFltThreads, obs_module_text("LanVid.Filter.Threads"), 0, 64, 1);
-    obs_properties_add_bool(props, kFltAudio, obs_module_text("LanVid.Filter.AudioEnable"));
+    // Video-only filter (OBS_SOURCE_VIDEO): no stereo-audio checkbox that would silently do nothing.
     obs_properties_add_button2(props, kFltForceIdr, obs_module_text("LanVid.Filter.ForceIdr"), on_filter_force_idr, data);
 
     return props;

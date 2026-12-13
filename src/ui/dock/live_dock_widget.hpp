@@ -7,6 +7,7 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <vector>
 
 #include "core/lanvid_backend.hpp"
 #include "ui/theme/vu_meter_widget.hpp"
@@ -29,7 +30,7 @@ private:
     QTimer* timer_ = nullptr;
 
     QVBoxLayout* cam_strip_layout_ = nullptr;
-    size_t last_cam_count_ = 0;
+    std::vector<uint32_t> last_cam_ids_;
 
     QPushButton* all_call_btn_ = nullptr;
     QPushButton* ptt_btn_ = nullptr;

@@ -347,11 +347,20 @@ void SdkLanVidBackend::update_telemetry_histories_locked() {
         for (uint32_t i = 0; i < cnt; ++i) {
             LV_MultiCamSlotInfo info{};
             if (lv_multicam_get_slot_info(mc_, i, &info) != LV_OK) continue;
-            if (!info.bound && !info.streaming) continue;
+            const std::string key = "rx_slot_" + std::to_string(i);
+            if (!info.bound && !info.streaming) {
+                auto it = telemetry_.find(key);
+                if (it != telemetry_.end()) {
+                    it->second.state = StreamState::Stopped;
+                    it->second.fps = 0.0;
+                    it->second.bitrate_mbps = 0.0;
+                    push_history(it->second.bitrate_history, 0.0);
+                }
+                continue;
+            }
             LV_MultiCamSlotExt ext{};
             lv_multicam_get_slot_ext(mc_, i, &ext);
 
-            const std::string key = "rx_slot_" + std::to_string(i);
             auto& tel = telemetry_[key];
             tel.stream_key = key;
             tel.display_name = "RX · " + std::string(info.label) +
@@ -1065,6 +1074,16 @@ bool SdkLanVidBackend::request_camera_keyframe(uint32_t camera_id) {
     std::lock_guard<std::mutex> tlk(tally_mu_);
     if (!tally_) return false;
     return lv_tally_intercom_request_keyframe(tally_, camera_id) == LV_OK;
+}
+
+void SdkLanVidBackend::set_sender_config(bool is_preview, const SenderChannelConfig& cfg) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (is_preview) {
+        settings_.preview_output = cfg;
+    } else {
+        settings_.main_output = cfg;
+    }
+    save_settings_to_file(config_path_, settings_);
 }
 
 bool SdkLanVidBackend::start_sender(bool is_preview, const SenderChannelConfig& cfg) {

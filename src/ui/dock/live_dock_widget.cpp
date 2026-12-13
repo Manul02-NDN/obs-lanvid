@@ -114,10 +114,20 @@ LiveDockWidget::LiveDockWidget(ILanVidBackend& backend, QWidget* parent)
                                              float(vol_slider_->value()) / 100.0f, cur.sidetone_gain);
     };
     connect(ptt_btn_, &QPushButton::pressed, this, [push_ic]() { push_ic(true); });
-    connect(ptt_btn_, &QPushButton::released, this, [push_ic]() { push_ic(false); });
-    connect(all_call_btn_, &QPushButton::toggled, this, [this, push_ic]() { push_ic(ptt_btn_->isDown()); });
-    connect(mute_btn_, &QPushButton::toggled, this, [this, push_ic]() { push_ic(ptt_btn_->isDown()); });
-    connect(vol_slider_, &QSlider::valueChanged, this, [this, push_ic]() { push_ic(ptt_btn_->isDown()); });
+    connect(ptt_btn_, &QPushButton::released, this, [this, push_ic]() {
+        if (!backend_.settings().tally_intercom.latch_mode) {
+            push_ic(false);
+        }
+    });
+    connect(all_call_btn_, &QPushButton::toggled, this, [this, push_ic]() {
+        push_ic(backend_.settings().tally_intercom.latch_mode || ptt_btn_->isDown());
+    });
+    connect(mute_btn_, &QPushButton::toggled, this, [this, push_ic]() {
+        push_ic(backend_.settings().tally_intercom.latch_mode || ptt_btn_->isDown());
+    });
+    connect(vol_slider_, &QSlider::valueChanged, this, [this, push_ic]() {
+        push_ic(backend_.settings().tally_intercom.latch_mode || ptt_btn_->isDown());
+    });
 
     applyTheme(true);
 
@@ -147,16 +157,34 @@ void LiveDockWidget::refresh() {
     tc_lbl_->setText(QString::fromStdString(iso.session_timecode));
 
     const auto ic = backend_.intercom_live_state();
+    const auto tcfg = backend_.settings().tally_intercom;
     tx_vu_->setLevelDbfs(ic.tx_peak_dbfs);
     rx_vu_->setLevelDbfs(ic.rx_peak_dbfs);
+    if (all_call_btn_->isChecked() != tcfg.all_call) {
+        QSignalBlocker blk(all_call_btn_);
+        all_call_btn_->setChecked(tcfg.all_call);
+    }
+    if (mute_btn_->isChecked() != tcfg.listen_muted) {
+        QSignalBlocker blk(mute_btn_);
+        mute_btn_->setChecked(tcfg.listen_muted);
+    }
+    const int target_vol = int(tcfg.rx_gain * 100.0f + 0.5f);
+    if (!vol_slider_->isSliderDown() && vol_slider_->value() != target_vol) {
+        QSignalBlocker blk(vol_slider_);
+        vol_slider_->setValue(target_vol);
+    }
 
     const auto cams = backend_.tally_cameras();
-    if (cams.size() != last_cam_count_) {
+    std::vector<uint32_t> cur_ids;
+    cur_ids.reserve(cams.size());
+    for (const auto& c : cams) cur_ids.push_back(c.camera_id);
+
+    if (cur_ids != last_cam_ids_) {
         while (auto* item = cam_strip_layout_->takeAt(0)) {
             if (item->widget()) delete item->widget();
             delete item;
         }
-        last_cam_count_ = cams.size();
+        last_cam_ids_ = cur_ids;
         for (const auto& c : cams) {
             auto* row_w = new QWidget(this);
             auto* row = new QHBoxLayout(row_w);
@@ -171,8 +199,10 @@ void LiveDockWidget::refresh() {
             badge->setObjectName(QString("badge_%1").arg(c.camera_id));
             auto* lbl = new QLabel(QString::fromStdString(c.label), row_w);
             auto* bat = new QLabel(QString("%1%").arg(c.battery_pct), row_w);
+            bat->setObjectName(QString("bat_%1").arg(c.camera_id));
             bat->setProperty("role", "muted");
             auto* tbtn = new QPushButton("Talk", row_w);
+            tbtn->setObjectName(QString("talk_%1").arg(c.camera_id));
             tbtn->setCheckable(true);
             tbtn->setChecked(c.talk_to_cam);
             tbtn->setProperty("compact", true);
@@ -201,6 +231,15 @@ void LiveDockWidget::refresh() {
                 badge->setText(c.tally_state == TallyState::Program ? "PGM"
                                : (c.tally_state == TallyState::Preview ? "PVW" : "STBY"));
                 set_badge_role(badge, role);
+            }
+            if (auto* bat = findChild<QLabel*>(QString("bat_%1").arg(c.camera_id))) {
+                bat->setText(QString("%1%").arg(c.battery_pct));
+            }
+            if (auto* tbtn = findChild<QPushButton*>(QString("talk_%1").arg(c.camera_id))) {
+                if (tbtn->isChecked() != c.talk_to_cam) {
+                    QSignalBlocker blk(tbtn);
+                    tbtn->setChecked(c.talk_to_cam);
+                }
             }
         }
     }

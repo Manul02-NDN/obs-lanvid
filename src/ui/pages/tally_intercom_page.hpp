@@ -10,6 +10,7 @@
 #include <QSpinBox>
 #include <QTableWidget>
 #include <QWidget>
+#include <vector>
 
 #include "core/lanvid_backend.hpp"
 #include "ui/theme/vu_meter_widget.hpp"
@@ -30,7 +31,7 @@ private:
 
     ILanVidBackend& backend_;
     bool loading_ = false;
-    size_t last_cam_count_ = 0;
+    std::vector<uint32_t> last_cam_ids_;
 
     QPushButton* server_toggle_btn_ = nullptr;
     QSpinBox* port_spin_ = nullptr;

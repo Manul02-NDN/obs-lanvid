@@ -50,6 +50,7 @@ TallyIntercomPage::TallyIntercomPage(ILanVidBackend& backend, QWidget* parent)
     r1->addWidget(port_spin_);
     r1->addWidget(auto_obs_tally_chk_);
     r1->addWidget(high_bright_chk_);
+    high_bright_chk_->setVisible(false);  // not consumed by any tally transport: hidden instead of a dead toggle
     r1->addStretch();
     srv_lay->addLayout(r1);
 
@@ -75,6 +76,11 @@ TallyIntercomPage::TallyIntercomPage(ILanVidBackend& backend, QWidget* parent)
     r2->addSpacing(12);
     r2->addWidget(new QLabel(L("Голосовий кодек:", "Voice Codec:"), srv_card));
     r2->addWidget(codec_combo_);
+    // The intercom codec is negotiated by the SDK (Opus with PCM16 fallback): the selector had no effect.
+    codec_combo_->setVisible(false);
+    if (auto* lbl = r2->itemAt(r2->count() - 2) ? qobject_cast<QLabel*>(r2->itemAt(r2->count() - 2)->widget()) : nullptr) {
+        lbl->setVisible(false);
+    }
     r2->addStretch();
     srv_lay->addLayout(r2);
 
@@ -174,6 +180,7 @@ TallyIntercomPage::TallyIntercomPage(ILanVidBackend& backend, QWidget* parent)
     gain_row->addWidget(new QLabel(L("Sidetone:", "Sidetone:"), dir_card));
     gain_row->addWidget(sidetone_slider_, 1);
     gain_row->addWidget(duck_chk_);
+    duck_chk_->setVisible(false);  // OBS program ducking is not implemented: no dead checkbox (live badge stays)
     gain_row->addWidget(duck_badge_);
     dir_lay->addLayout(gain_row);
 
@@ -219,6 +226,7 @@ TallyIntercomPage::TallyIntercomPage(ILanVidBackend& backend, QWidget* parent)
         cam_table_->horizontalHeader()->setSectionResizeMode(c, QHeaderView::ResizeToContents);
     }
     mat_lay->addWidget(cam_table_);
+    cam_table_->setColumnHidden(4, true);  // per-camera Hi-Bright has no backend effect
     root->addWidget(mat_card);
     root->addStretch();
 
@@ -357,7 +365,9 @@ void TallyIntercomPage::pushDirectorState() {
 
 void TallyIntercomPage::rebuildCameraTable(const std::vector<TallyCameraState>& cams) {
     cam_table_->setRowCount(int(cams.size()));
-    last_cam_count_ = cams.size();
+    last_cam_ids_.clear();
+    last_cam_ids_.reserve(cams.size());
+    for (const auto& c : cams) last_cam_ids_.push_back(c.camera_id);
     for (int r = 0; r < int(cams.size()); ++r) {
         const auto& c = cams[size_t(r)];
         const uint32_t cid = c.camera_id;
@@ -480,6 +490,29 @@ void TallyIntercomPage::refresh() {
     sidetone_slider_->setEnabled(voice_on);
     duck_chk_->setEnabled(voice_on);
 
+    if (latch_btn_->isChecked() != tcfg.latch_mode) {
+        QSignalBlocker blk(latch_btn_);
+        latch_btn_->setChecked(tcfg.latch_mode);
+    }
+    if (all_call_btn_->isChecked() != tcfg.all_call) {
+        QSignalBlocker blk(all_call_btn_);
+        all_call_btn_->setChecked(tcfg.all_call);
+    }
+    if (mute_rx_btn_->isChecked() != tcfg.listen_muted) {
+        QSignalBlocker blk(mute_rx_btn_);
+        mute_rx_btn_->setChecked(tcfg.listen_muted);
+    }
+    const int target_rx = int(tcfg.rx_gain * 100.0f + 0.5f);
+    if (!rx_gain_slider_->isSliderDown() && rx_gain_slider_->value() != target_rx) {
+        QSignalBlocker blk(rx_gain_slider_);
+        rx_gain_slider_->setValue(target_rx);
+    }
+    const int target_st = int(tcfg.sidetone_gain * 100.0f + 0.5f);
+    if (!sidetone_slider_->isSliderDown() && sidetone_slider_->value() != target_st) {
+        QSignalBlocker blk(sidetone_slider_);
+        sidetone_slider_->setValue(target_st);
+    }
+
     tx_vu_->setLevelDbfs(live.tx_peak_dbfs);
     rx_vu_->setLevelDbfs(live.rx_peak_dbfs);
     const bool ducking = live.ducking_gain < 0.9f;
@@ -491,7 +524,11 @@ void TallyIntercomPage::refresh() {
                                 .arg(live.duplicates_dropped));
 
     const auto cams = backend_.tally_cameras();
-    if (cams.size() != last_cam_count_) {
+    std::vector<uint32_t> cur_ids;
+    cur_ids.reserve(cams.size());
+    for (const auto& c : cams) cur_ids.push_back(c.camera_id);
+
+    if (cur_ids != last_cam_ids_) {
         rebuildCameraTable(cams);
     } else {
         for (int r = 0; r < int(cams.size()); ++r) {
@@ -503,6 +540,24 @@ void TallyIntercomPage::refresh() {
                 if (cb->currentIndex() != int(c.tally_state)) {
                     QSignalBlocker blk(cb);
                     cb->setCurrentIndex(int(c.tally_state));
+                }
+            }
+            if (auto* rbtn = qobject_cast<QPushButton*>(cam_table_->cellWidget(r, 3))) {
+                if (rbtn->isChecked() != c.rec_trigger) {
+                    QSignalBlocker blk(rbtn);
+                    rbtn->setChecked(c.rec_trigger);
+                }
+            }
+            if (auto* tbtn = qobject_cast<QPushButton*>(cam_table_->cellWidget(r, 5))) {
+                if (tbtn->isChecked() != c.talk_to_cam) {
+                    QSignalBlocker blk(tbtn);
+                    tbtn->setChecked(c.talk_to_cam);
+                }
+            }
+            if (auto* lbtn = qobject_cast<QPushButton*>(cam_table_->cellWidget(r, 6))) {
+                if (lbtn->isChecked() != c.listen_from_cam) {
+                    QSignalBlocker blk(lbtn);
+                    lbtn->setChecked(c.listen_from_cam);
                 }
             }
             if (auto* vu = qobject_cast<VuMeterWidget*>(cam_table_->cellWidget(r, 7))) {

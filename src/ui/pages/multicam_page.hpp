@@ -27,6 +27,9 @@ public:
     void refresh();
     void loadFromSettings();
 
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 signals:
     void openCameraControl(uint32_t camera_id);
 

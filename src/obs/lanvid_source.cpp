@@ -163,6 +163,8 @@ struct LanVidSourceData {
     int cam_ae_lock = -1;
     int cam_ev_x10 = -32768;
     bool cam_reset_pending = false;
+    int cam_last_sent_lens = -1;    // lens/zoom only go out when they changed: a lens switch never drags
+    int cam_last_sent_zoom = 100;   // a stale zoom_x100 = 100 along (which would clamp 0.5x / 5x back to 1x)
     uint64_t cam_ctrl_rev = 0;
     uint32_t cam_ctrl_seq = 0;
 
@@ -777,16 +779,36 @@ bool on_force_idr(obs_properties_t* /*props*/, obs_property_t* /*p*/, void* data
     return false;
 }
 
+// Keeps the Zoom slider consistent with the chosen lens so a lens switch never sends a contradicting zoom.
+bool on_cam_lens_changed(obs_properties_t* /*props*/, obs_property_t* /*p*/, obs_data_t* settings) {
+    if (!settings) return false;
+    const int lens = int(obs_data_get_int(settings, kPropCamLens));
+    const int zoom = int(obs_data_get_int(settings, kPropCamZoomX100));
+    int want = zoom;
+    switch (lens) {
+        case 1: if (zoom >= 100) want = 50; break;               // 0.5x Ultra-Wide
+        case 0: if (zoom < 100 || zoom >= 200) want = 100; break;  // 1x Wide
+        case 2: if (zoom < 200) want = 500; break;               // 5x Tele
+        case 3: want = 100; break;                               // Front
+        default: break;
+    }
+    if (want == zoom) return false;
+    obs_data_set_int(settings, kPropCamZoomX100, want);
+    return true;
+}
+
 bool on_reset_remote_camera(obs_properties_t* /*props*/, obs_property_t* /*p*/, void* data) {
     auto* d = static_cast<LanVidSourceData*>(data);
     if (!d) return false;
     {
         std::lock_guard<std::mutex> lk(d->cfg_mu);
-        d->cam_lens = 0;
+        d->cam_lens = -1;
         d->cam_zoom_x100 = 100;
-        d->cam_af_mode = 1;
-        d->cam_ae_lock = 0;
-        d->cam_ev_x10 = 0;
+        d->cam_af_mode = 0;
+        d->cam_ae_lock = -1;
+        d->cam_ev_x10 = -32768;
+        d->cam_last_sent_lens = -1;
+        d->cam_last_sent_zoom = 100;
         d->cam_reset_pending = true;
         ++d->cam_ctrl_rev;
     }
@@ -1071,6 +1093,15 @@ void src_update(void* data, obs_data_t* settings) {
         d->audio_buffer_ms = obs_data_get_double(settings, kPropAudioBufferMs);
         d->os_audio = new_os_aud;
         d->auto_tally = obs_data_get_bool(settings, kPropAutoTally);
+        if (!d->auto_tally && d->tally_state.load(std::memory_order_acquire) == 2u) {
+            // Unchecking Auto-sync Tally must not leave the phone stuck ON AIR (red + On-Air bitrate).
+            d->tally_state.store(1u, std::memory_order_release);
+#if defined(_WIN32) && defined(OBS_LANVID_HAS_ULLC_D3D11)
+            if (d->ullc_started.load(std::memory_order_acquire)) {
+                d->ullc_engine.set_obs_tally_state(1u);
+            }
+#endif
+        }
 
         if (!d->playout_initialized) {
             apply_playout = (playout_delay != 33 || playout_mode != 1);
@@ -1534,10 +1565,16 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                     ccmd.flags = LV_ULLC_CAM_FLAG_RESET_AUTO;
                                     d->cam_reset_pending = false;
                                 } else {
-                                    if (d->cam_lens >= 0 && d->cam_lens <= 3) ccmd.lens = uint8_t(d->cam_lens);
-                                    if (d->cam_zoom_x100 >= 50 && d->cam_zoom_x100 <= 600) {
+                                    const bool lens_changed = (d->cam_lens != d->cam_last_sent_lens);
+                                    const bool zoom_changed = (d->cam_zoom_x100 != d->cam_last_sent_zoom);
+                                    if (lens_changed && d->cam_lens >= 0 && d->cam_lens <= 3) {
+                                        ccmd.lens = uint8_t(d->cam_lens);
+                                    }
+                                    if (zoom_changed && d->cam_zoom_x100 >= 50 && d->cam_zoom_x100 <= 600) {
                                         ccmd.zoom_x100 = uint16_t(d->cam_zoom_x100);
                                     }
+                                    d->cam_last_sent_lens = d->cam_lens;
+                                    d->cam_last_sent_zoom = d->cam_zoom_x100;
                                     if (d->cam_af_mode >= 1 && d->cam_af_mode <= 2) {
                                         ccmd.af_mode = uint8_t(d->cam_af_mode);
                                     }
@@ -1694,6 +1731,21 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                 const float rms_db = (rms > 1e-6f) ? (20.0f * std::log10(rms)) : -120.0f;
                                 d->ullc_engine.notify_audio_levels(peak_db, rms_db);
                             }
+                        }
+                    }
+
+                    if (loss_mode == 1) {
+                        const uint64_t last_ns = d->last_live_frame_ns.load(std::memory_order_relaxed);
+                        const auto ullc_now = std::chrono::steady_clock::now();
+                        if ((last_ns == 0 || (obs_now_ns() - last_ns) > 1'500'000'000ULL) && ullc_now >= next_standby) {
+                            const int cw = int(d->ullc_canvas_w.load(std::memory_order_relaxed));
+                            const int ch = int(d->ullc_canvas_h.load(std::memory_order_relaxed));
+                            const uint8_t tval = d->tally_state.load(std::memory_order_relaxed);
+                            const TallyState ts = (tval == 2u) ? TallyState::Program
+                                                               : (tval == 1u ? TallyState::Preview : TallyState::Standby);
+                            render_standby_card_bgra(frame_buf, cw, ch, 0, ts, standby_tick++);
+                            stage_cpu_video_frame(d, frame_buf.data(), uint32_t(cw * 4), uint32_t(cw), uint32_t(ch), false, false);
+                            next_standby = ullc_now + std::chrono::milliseconds(100);
                         }
                     }
 
@@ -1915,38 +1967,39 @@ void src_video_render(void* data, gs_effect_t* effect) {
                 d, static_cast<uint32_t>(slot_desc.dxgi_shared_handle));
         }
 
-        if (loss_mode == 2) {
-            const uint64_t last_ns = d->last_live_frame_ns.load(std::memory_order_relaxed);
-            if (last_ns == 0 || (obs_now_ns() - last_ns) > 500'000'000ULL) {
-                return;  // Transparent black screen on signal loss > 500 ms
+        const uint64_t last_ns = d->last_live_frame_ns.load(std::memory_order_relaxed);
+        if (loss_mode == 2 && (last_ns == 0 || (obs_now_ns() - last_ns) > 500'000'000ULL)) {
+            return;  // Transparent black screen on signal loss > 500 ms
+        }
+
+        const bool show_ullc_standby = (loss_mode == 1 && (last_ns == 0 || (obs_now_ns() - last_ns) > 1'500'000'000ULL));
+        if (!show_ullc_standby) {
+            gs_texture_t* tex = d->current_kmt_tex;
+            if (!tex) return;
+
+            const uint32_t cx = d->ullc_canvas_w.load(std::memory_order_relaxed);
+            const uint32_t cy = d->ullc_canvas_h.load(std::memory_order_relaxed);
+            d->cur_width.store(cx, std::memory_order_relaxed);
+            d->cur_height.store(cy, std::memory_order_relaxed);
+
+            const bool tex_has_srgb_srv = (gs_texture_get_color_format(tex) == GS_BGRA);
+            const bool prev_srgb = gs_framebuffer_srgb_enabled();
+            gs_enable_framebuffer_srgb(tex_has_srgb_srv);
+            gs_blend_state_push();
+            gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+
+            gs_eparam_t* const image = gs_effect_get_param_by_name(effect, "image");
+            if (tex_has_srgb_srv) {
+                gs_effect_set_texture_srgb(image, tex);
+            } else {
+                gs_effect_set_texture(image, tex);
             }
+            gs_draw_sprite(tex, 0, cx, cy);
+
+            gs_blend_state_pop();
+            gs_enable_framebuffer_srgb(prev_srgb);
+            return;
         }
-
-        gs_texture_t* tex = d->current_kmt_tex;
-        if (!tex) return;
-
-        const uint32_t cx = d->ullc_canvas_w.load(std::memory_order_relaxed);
-        const uint32_t cy = d->ullc_canvas_h.load(std::memory_order_relaxed);
-        d->cur_width.store(cx, std::memory_order_relaxed);
-        d->cur_height.store(cy, std::memory_order_relaxed);
-
-        const bool tex_has_srgb_srv = (gs_texture_get_color_format(tex) == GS_BGRA);
-        const bool prev_srgb = gs_framebuffer_srgb_enabled();
-        gs_enable_framebuffer_srgb(tex_has_srgb_srv);
-        gs_blend_state_push();
-        gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-
-        gs_eparam_t* const image = gs_effect_get_param_by_name(effect, "image");
-        if (tex_has_srgb_srv) {
-            gs_effect_set_texture_srgb(image, tex);
-        } else {
-            gs_effect_set_texture(image, tex);
-        }
-        gs_draw_sprite(tex, 0, cx, cy);
-
-        gs_blend_state_pop();
-        gs_enable_framebuffer_srgb(prev_srgb);
-        return;
     }
 #endif
 
@@ -2019,15 +2072,15 @@ obs_properties_t* src_get_properties(void* data) {
     obs_property_t* br = obs_properties_add_list(
         props, kPropOnAirKbps, obs_module_text("LanVid.Source.OnAirBitrate"),
         OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-    obs_property_list_add_int(br, "6 Мбіт/с (Економ Wi-Fi)", 6000);
-    obs_property_list_add_int(br, "10 Мбіт/с (Легкий Wi-Fi)", 10000);
-    obs_property_list_add_int(br, "15 Мбіт/с (Стандарт Wi-Fi)", 15000);
-    obs_property_list_add_int(br, "25 Мбіт/с", 25000);
-    obs_property_list_add_int(br, "35 Мбіт/с", 35000);
-    obs_property_list_add_int(br, "40 Мбіт/с (Студія HQ — рекомендовано)", 40000);
-    obs_property_list_add_int(br, "45 Мбіт/с", 45000);
-    obs_property_list_add_int(br, "55 Мбіт/с", 55000);
-    obs_property_list_add_int(br, "65 Мбіт/с", 65000);
+    obs_property_list_add_int(br, obs_module_text("LanVid.Source.Bitrate.6M"), 6000);
+    obs_property_list_add_int(br, obs_module_text("LanVid.Source.Bitrate.10M"), 10000);
+    obs_property_list_add_int(br, obs_module_text("LanVid.Source.Bitrate.15M"), 15000);
+    obs_property_list_add_int(br, obs_module_text("LanVid.Source.Bitrate.25M"), 25000);
+    obs_property_list_add_int(br, obs_module_text("LanVid.Source.Bitrate.35M"), 35000);
+    obs_property_list_add_int(br, obs_module_text("LanVid.Source.Bitrate.40M"), 40000);
+    obs_property_list_add_int(br, obs_module_text("LanVid.Source.Bitrate.45M"), 45000);
+    obs_property_list_add_int(br, obs_module_text("LanVid.Source.Bitrate.55M"), 55000);
+    obs_property_list_add_int(br, obs_module_text("LanVid.Source.Bitrate.65M"), 65000);
     obs_properties_add_bool(props, kPropPreviewEco, obs_module_text("LanVid.Source.PreviewEco"));
 
     // 4. Resolution & Frame Rate (24 / 25 / 30 / 50 / 60 FPS)
@@ -2085,6 +2138,7 @@ obs_properties_t* src_get_properties(void* data) {
     obs_property_list_add_int(c_lens, "1× (Wide)", 0);
     obs_property_list_add_int(c_lens, "5× (Tele)", 2);
     obs_property_list_add_int(c_lens, "Front", 3);
+    obs_property_set_modified_callback(c_lens, on_cam_lens_changed);
 
     obs_properties_add_int_slider(cam_grp, kPropCamZoomX100,
                                   obs_module_text("LanVid.Source.CamCtrl.Zoom"), 50, 600, 10);
