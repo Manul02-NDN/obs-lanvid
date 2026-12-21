@@ -17,6 +17,7 @@
 
 #include <lanvid/lanvid_sdk.h>
 
+#include "core/color_match_bridge.hpp"
 #include "core/sdk_backend.hpp"
 
 namespace {
@@ -109,7 +110,7 @@ int main(int argc, char* argv[]) {
     int rx_audio_frames = 0;
 
     const auto loop_t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < 30; ++i) {
+    for (int i = 0; i < 40; ++i) {
         for (int y = 0; y < kH; ++y) {
             uint8_t* row = bgra.data() + size_t(y) * size_t(kW) * 4;
             for (int x = 0; x < kW; ++x) {
@@ -266,6 +267,40 @@ int main(int argc, char* argv[]) {
     backend.stop_tally_intercom();
     backend.stop_multicam();
 
-    std::cout << "[PASS] obs-lanvid live SDK loopback test (Video + Stereo Audio + Tally + Control + ConfigSync + Fan-Out + Slot Relay + Split-Intercom QR)\n";
+    // 5. Verify Studio Auto Camera Match coordinator bridge (SHM leader + Pre-Grade stats + PGM Split guard)
+    {
+        auto& cm = obs_lanvid::global_color_match_bridge();
+        cm.init_from_saved(2, 9101u, true);
+        cm.register_stream(9101u, "127.0.0.1", 5029u, "Master Cam", false, true);
+        cm.register_stream(9102u, "127.0.0.1", 5029u, "Warm Cam", false, true);
+
+        obs_lanvid::AutoColorStreamTrim tr{};
+        tr.preview_split = true;
+        cm.write_stream_trim(9102u, tr);
+
+        std::vector<uint8_t> ref_img(64u * 36u * 4u, 140u);
+        std::vector<uint8_t> warm_img(64u * 36u * 4u, 0u);
+        for (size_t p = 0; p < 64u * 36u; ++p) {
+            ref_img[p * 4u + 3u]  = 255u;
+            warm_img[p * 4u + 0u] = 75u;   // B
+            warm_img[p * 4u + 1u] = 105u;  // G
+            warm_img[p * 4u + 2u] = 145u;  // R
+            warm_img[p * 4u + 3u] = 255u;
+        }
+        cm.grade_cpu_frame_in_place(9101u, false, ref_img.data(), 64u, 36u, 64u * 4u, false, 1u);
+        cm.grade_cpu_frame_in_place(9102u, false, warm_img.data(), 64u, 36u, 64u * 4u, false, 1u);
+        cm.tick_service();
+
+        // Transitioning 9102 to ON AIR PGM must immediately force preview_split OFF
+        cm.update_stream_pgm(9102u, true);
+        obs_lanvid::AutoColorStreamSnapshot snap{};
+        if (!cm.find_stream_by_ip_or_id("", 9102u, snap) || snap.trim.preview_split || !snap.is_on_air_pgm) {
+            return fail("StudioColorMatchBridge failed to enforce PGM Split-Screen protection");
+        }
+        cm.trigger_reset_all();
+        cm.shutdown_and_release_leader();
+    }
+
+    std::cout << "[PASS] obs-lanvid live SDK loopback test (Video + Stereo Audio + Tally + Control + ConfigSync + Fan-Out + Slot Relay + Split-Intercom QR + Studio Auto Camera Match)\n";
     return 0;
 }

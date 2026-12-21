@@ -54,6 +54,38 @@ LiveDockWidget::LiveDockWidget(ILanVidBackend& backend, QWidget* parent)
     cam_lay->addLayout(cam_strip_layout_);
     root->addWidget(cam_card);
 
+    // Studio Auto Camera Match Quick Bar
+    auto* cm_card = make_card(this, L("Автоколір (Auto Match)", "Auto Camera Match"));
+    auto* cm_lay = qobject_cast<QVBoxLayout*>(cm_card->layout());
+    cm_lay->setContentsMargins(10, 8, 10, 8);
+    cm_lay->setSpacing(6);
+
+    auto* cm_r1 = new QHBoxLayout();
+    cm_r1->setSpacing(6);
+    cm_dock_master_ = new QComboBox(cm_card);
+    cm_dock_master_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    cm_dock_master_->setMinimumContentsLength(8);
+    cm_dock_badge_ = make_badge(L("Вимк.", "Off"), "stby", cm_card);
+    cm_r1->addWidget(cm_dock_master_, 1);
+    cm_r1->addWidget(cm_dock_badge_);
+    cm_lay->addLayout(cm_r1);
+
+    auto* cm_r2 = new QHBoxLayout();
+    cm_r2->setSpacing(4);
+    cm_dock_match_btn_ = new QPushButton(L("⚡ Звести", "⚡ Match"), cm_card);
+    cm_dock_match_btn_->setProperty("btn", "primary");
+    cm_dock_match_btn_->setProperty("compact", true);
+    cm_dock_live_btn_ = new QPushButton("Live", cm_card);
+    cm_dock_live_btn_->setCheckable(true);
+    cm_dock_live_btn_->setProperty("compact", true);
+    cm_dock_off_btn_ = new QPushButton(L("Вимк.", "Off"), cm_card);
+    cm_dock_off_btn_->setProperty("compact", true);
+    cm_r2->addWidget(cm_dock_match_btn_, 2);
+    cm_r2->addWidget(cm_dock_live_btn_, 1);
+    cm_r2->addWidget(cm_dock_off_btn_, 1);
+    cm_lay->addLayout(cm_r2);
+    root->addWidget(cm_card);
+
     // Intercom Quick Bar
     auto* ic_card = make_card(this, L("Інтерком режисера", "Director Intercom"));
     auto* ic_lay = qobject_cast<QVBoxLayout*>(ic_card->layout());
@@ -107,6 +139,38 @@ LiveDockWidget::LiveDockWidget(ILanVidBackend& backend, QWidget* parent)
     connect(qr_btn, &QPushButton::clicked, this, [this]() { emit openQrRequested(); });
     connect(cc_btn, &QPushButton::clicked, this, [this]() { emit openControlCenterRequested(); });
 
+    auto save_cm_dock = [this]() {
+        const auto gs = global_color_match_bridge().global_snapshot();
+        auto s = backend_.settings();
+        s.auto_color_match.mode = gs.mode;
+        if (gs.master_stream_id != 0u) s.auto_color_match.master_stream_id = gs.master_stream_id;
+        s.auto_color_match.allow_physical_ctrl = gs.allow_physical;
+        backend_.apply_settings(s);
+    };
+    connect(cm_dock_master_, &QComboBox::currentIndexChanged, this, [this, save_cm_dock]() {
+        const uint16_t msid = uint16_t(cm_dock_master_->currentData().toUInt());
+        if (msid != 0u) {
+            global_color_match_bridge().set_master_stream_id(msid);
+            save_cm_dock();
+            refresh();
+        }
+    });
+    connect(cm_dock_match_btn_, &QPushButton::clicked, this, [this, save_cm_dock]() {
+        global_color_match_bridge().trigger_one_shot();
+        save_cm_dock();
+        refresh();
+    });
+    connect(cm_dock_live_btn_, &QPushButton::clicked, this, [this, save_cm_dock](bool checked) {
+        global_color_match_bridge().set_mode(checked ? 2 : 0);
+        save_cm_dock();
+        refresh();
+    });
+    connect(cm_dock_off_btn_, &QPushButton::clicked, this, [this, save_cm_dock]() {
+        global_color_match_bridge().set_mode(0);
+        save_cm_dock();
+        refresh();
+    });
+
     auto push_ic = [this](bool talk) {
         const auto cur = backend_.settings().tally_intercom;
         backend_.set_director_intercom_state(talk, cur.latch_mode, all_call_btn_->isChecked(),
@@ -135,6 +199,9 @@ LiveDockWidget::LiveDockWidget(ILanVidBackend& backend, QWidget* parent)
     timer_->setInterval(300);
     connect(timer_, &QTimer::timeout, this, [this]() {
         backend_.tick();
+        if (!backend_.is_live_sdk()) {
+            global_color_match_bridge().tick_service();
+        }
         refresh();
     });
     timer_->start();
@@ -254,6 +321,57 @@ void LiveDockWidget::refresh() {
     health_lbl_->setText(QString("LanVid · P50: %1 ms · Σ %2 Mbps")
                              .arg(best_lat, 0, 'f', 1)
                              .arg(sum_mbps, 0, 'f', 1));
+
+    // Sync Studio Auto Camera Match Dock controls
+    const auto cm_gs = global_color_match_bridge().global_snapshot();
+    const auto cm_streams = global_color_match_bridge().list_streams();
+    {
+        QSignalBlocker blk_live(cm_dock_live_btn_);
+        cm_dock_live_btn_->setChecked(cm_gs.mode == 2);
+    }
+    if (cm_gs.mode == 0) {
+        cm_dock_badge_->setText(L("Вимк.", "Off"));
+        set_badge_role(cm_dock_badge_, "stby");
+    } else if (cm_gs.mode == 1 && cm_gs.one_shot_stage == 2u) {
+        cm_dock_badge_->setText("Lock");
+        set_badge_role(cm_dock_badge_, "ok");
+    } else if (cm_gs.mode == 1 && cm_gs.one_shot_stage == 1u) {
+        cm_dock_badge_->setText("ISP...");
+        set_badge_role(cm_dock_badge_, "warn");
+    } else {
+        cm_dock_badge_->setText(cm_gs.mode == 2 ? "Live" : "Auto");
+        set_badge_role(cm_dock_badge_, "ok");
+    }
+    {
+        QSignalBlocker blk_m(cm_dock_master_);
+        bool diff = (cm_dock_master_->count() != int(cm_streams.size()));
+        if (!diff) {
+            for (int i = 0; i < int(cm_streams.size()); ++i) {
+                if (cm_dock_master_->itemData(i).toUInt() != cm_streams[size_t(i)].stream_id) {
+                    diff = true;
+                    break;
+                }
+            }
+        }
+        if (diff) {
+            cm_dock_master_->clear();
+            for (const auto& s : cm_streams) {
+                cm_dock_master_->addItem(
+                    QString("%1%2").arg(s.is_master ? "★ " : "").arg(QString::fromStdString(s.name)),
+                    uint(s.stream_id));
+            }
+        } else {
+            for (int i = 0; i < int(cm_streams.size()); ++i) {
+                const auto& s = cm_streams[size_t(i)];
+                const QString lbl = QString("%1%2").arg(s.is_master ? "★ " : "").arg(QString::fromStdString(s.name));
+                if (cm_dock_master_->itemText(i) != lbl) cm_dock_master_->setItemText(i, lbl);
+            }
+        }
+        const int midx = cm_dock_master_->findData(uint(cm_gs.master_stream_id));
+        if (midx >= 0 && cm_dock_master_->currentIndex() != midx) {
+            cm_dock_master_->setCurrentIndex(midx);
+        }
+    }
 }
 
 }  // namespace obs_lanvid::ui

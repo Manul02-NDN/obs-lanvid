@@ -462,6 +462,12 @@ struct StreamTelemetry {
 
 // ---- Complete Persisted Plugin Settings ----
 
+struct AutoColorMatchSavedConfig {
+    int      mode                = 0;  // 0=Off, 1=OneShotLock, 2=ContinuousLive, 3=NeutralAuto
+    uint16_t master_stream_id    = 0;
+    bool     allow_physical_ctrl = true;
+};
+
 struct PluginSettings {
     NetworkConfig network;
     MultiCamConfig multicam;
@@ -470,6 +476,7 @@ struct PluginSettings {
     TallyIntercomConfig tally_intercom;
     IsoSessionConfig iso;
     VideoBusConfig videobus;
+    AutoColorMatchSavedConfig auto_color_match;
 };
 
 // ---- Backend Abstraction Interface (Mock in Phase 1 -> LanVidSDK v3.0.0 in Phase 2) ----

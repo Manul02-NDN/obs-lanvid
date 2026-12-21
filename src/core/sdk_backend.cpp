@@ -20,6 +20,7 @@
 
 #include "core/lanvid_config.hpp"
 #include "core/lanvid_i18n.hpp"
+#include "core/color_match_bridge.hpp"
 
 namespace obs_lanvid {
 
@@ -103,6 +104,9 @@ SdkLanVidBackend::SdkLanVidBackend() : config_path_(default_config_file_path()) 
     lv_init();
     settings_ = default_plugin_settings();
     load_settings_from_file(config_path_, settings_);
+    global_color_match_bridge().init_from_saved(settings_.auto_color_match.mode,
+                                                settings_.auto_color_match.master_stream_id,
+                                                settings_.auto_color_match.allow_physical_ctrl);
     set_language_preference(settings_.network.ui_language);
     lv_set_simd_enabled(settings_.network.enable_simd ? 1 : 0);
 
@@ -139,6 +143,7 @@ SdkLanVidBackend::~SdkLanVidBackend() {
     }
 
     stop_poll_thread();
+    global_color_match_bridge().shutdown_and_release_leader();
     intercom_audio_.stop();
     advertiser_.stop();
     // Stop MultiCam BEFORE destroying Tally so no in-flight IDR/telemetry callback can race teardown.
@@ -257,6 +262,7 @@ void SdkLanVidBackend::start_poll_thread() {
     poll_thread_ = std::thread([this]() {
         int retry_ticks = 0;
         int sync_ticks = 0;
+        int color_ticks = 0;
         int idr_ticks = 0;
         std::array<uint64_t, 16> prev_slot_pkts{};
         while (!poll_stop_.load(std::memory_order_acquire)) {
@@ -325,6 +331,10 @@ void SdkLanVidBackend::start_poll_thread() {
                         }
                     }
                 }
+            }
+            if (++color_ticks >= 10) { // 10 Hz Studio Auto Camera Match coordinator & leader failover
+                color_ticks = 0;
+                global_color_match_bridge().tick_service();
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }

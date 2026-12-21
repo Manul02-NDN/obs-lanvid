@@ -12,9 +12,13 @@
 #include <string>
 #include <vector>
 
+#include "core/color_match_bridge.hpp"
 #include "core/lanvid_backend.hpp"
 
 #if defined(_WIN32) && defined(OBS_LANVID_HAS_ULLC_D3D11)
+#ifdef slots
+#undef slots
+#endif
 #include <ullc/d3d11_receiver.hpp>
 #endif
 
@@ -256,6 +260,7 @@ void ullc_src_activate(void* data) {
     if (auto_t) {
         d->tally_state.store(2u, std::memory_order_release);
         d->engine.set_obs_tally_state(2u);  // ProgramOnAir -> 0 us VSync hold penalty!
+        global_color_match_bridge().update_stream_pgm(d->stream_id, true);
     }
 }
 
@@ -271,6 +276,7 @@ void ullc_src_deactivate(void* data) {
     if (auto_t && d->tally_state.load(std::memory_order_acquire) == 2u) {
         d->tally_state.store(1u, std::memory_order_release);
         d->engine.set_obs_tally_state(1u);
+        global_color_match_bridge().update_stream_pgm(d->stream_id, false);
     }
 }
 
@@ -388,6 +394,7 @@ void sync_ullc_sources_tally(const std::set<obs_source_t*>& pgm_sources,
         const uint8_t prev = d->tally_state.exchange(next_tally, std::memory_order_acq_rel);
         if (prev != next_tally) {
             d->engine.set_obs_tally_state(next_tally);
+            global_color_match_bridge().update_stream_pgm(d->stream_id, next_tally >= 2u);
         }
     }
 }

@@ -40,6 +40,7 @@
 #include <ullc/d3d11_receiver.hpp>
 #endif
 
+#include "core/color_match_bridge.hpp"
 #include "core/lanvid_backend.hpp"
 
 namespace obs_lanvid::obs_integration {
@@ -209,8 +210,11 @@ struct LanVidSourceData {
     std::atomic<bool> using_ullc_path{false};
     std::atomic<uint64_t> last_live_frame_ns{0};
     std::atomic<uint32_t> cam_thermal_level{0};
+    std::atomic<uint16_t> active_cpu_lvsp_sid{0};
 
     // CPU BGRA staging for LVSP HEVC/H.264 path (uploaded in video_render)
+    std::mutex cpu_stage_mu;
+    std::vector<uint8_t> cpu_stage_scratch;
     std::mutex cpu_frame_mu;
     std::vector<uint8_t> cpu_bgra_buf;
     uint32_t cpu_bgra_w = 0;
@@ -260,20 +264,34 @@ void stage_cpu_video_frame(LanVidSourceData* d, const uint8_t* data, uint32_t st
     if (!d || !data || w == 0 || h == 0 || w > 7680 || h > 4320) return;
     const size_t row_bytes = size_t(w) * 4u;
     {
-        std::lock_guard<std::mutex> lk(d->cpu_frame_mu);
-        d->cpu_bgra_buf.resize(row_bytes * size_t(h));
+        std::lock_guard<std::mutex> slk(d->cpu_stage_mu);
+        d->cpu_stage_scratch.resize(row_bytes * size_t(h));
         if (stride == row_bytes) {
-            std::memcpy(d->cpu_bgra_buf.data(), data, row_bytes * size_t(h));
+            std::memcpy(d->cpu_stage_scratch.data(), data, row_bytes * size_t(h));
         } else {
             for (uint32_t y = 0; y < h; ++y) {
-                std::memcpy(d->cpu_bgra_buf.data() + size_t(y) * row_bytes,
+                std::memcpy(d->cpu_stage_scratch.data() + size_t(y) * row_bytes,
                             data + size_t(y) * size_t(stride), row_bytes);
             }
         }
-        d->cpu_bgra_w = w;
-        d->cpu_bgra_h = h;
-        d->cpu_bgra_is_rgba = is_rgba;
-        d->cpu_frame_seq.fetch_add(1, std::memory_order_release);
+        if (mark_live && !d->using_ullc_path.load(std::memory_order_relaxed)) {
+            const uint16_t lsid = d->active_cpu_lvsp_sid.load(std::memory_order_relaxed);
+            if (lsid != 0u) {
+                const bool is_pgm = (d->tally_state.load(std::memory_order_relaxed) >= 2u) ||
+                                    d->active_on_pgm.load(std::memory_order_relaxed);
+                const uint64_t next_seq = d->cpu_frame_seq.load(std::memory_order_relaxed) + 1ull;
+                global_color_match_bridge().grade_cpu_frame_in_place(
+                    lsid, is_pgm, d->cpu_stage_scratch.data(), w, h, uint32_t(row_bytes), is_rgba, next_seq);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(d->cpu_frame_mu);
+            std::swap(d->cpu_bgra_buf, d->cpu_stage_scratch);
+            d->cpu_bgra_w = w;
+            d->cpu_bgra_h = h;
+            d->cpu_bgra_is_rgba = is_rgba;
+            d->cpu_frame_seq.fetch_add(1, std::memory_order_release);
+        }
     }
     d->cur_width.store(w, std::memory_order_relaxed);
     d->cur_height.store(h, std::memory_order_relaxed);
@@ -407,6 +425,17 @@ void restart_direct_rx(LanVidSourceData* d) {
     lv_receiver_set_audio_callback(d->direct_rx, direct_audio_cb, d);
     const int rc = lv_sdk_receiver_start(d->direct_rx, &cfg);
     d->direct_running.store(rc == LV_OK, std::memory_order_release);
+    if (rc == LV_OK) {
+        const std::string dkey = "lvsp-direct:" + std::to_string(cfg.bind_port);
+        uint16_t dsid = lv_ullc_stream_id_from_uuid(dkey.c_str());
+        if (dsid == 0u) dsid = uint16_t(50000u + (cfg.bind_port % 15000u));
+        d->active_cpu_lvsp_sid.store(dsid, std::memory_order_relaxed);
+        const std::string dname = cfg.device_name[0]
+                                      ? std::string(cfg.device_name)
+                                      : ("Direct UDP :" + std::to_string(cfg.bind_port));
+        global_color_match_bridge().register_stream(
+            dsid, "", 0, dname, d->tally_state.load(std::memory_order_relaxed) >= 2u, true);
+    }
 }
 #endif
 
@@ -621,7 +650,27 @@ std::string build_status_line(LanVidSourceData* d, int receive_mode, int slot_in
         if (st.qwave_service_stopped) {
             diag_str += " | ⚠️ Служба QWAVE зупинена — зворотний канал C(t) працює без пріоритету CS6 / DSCP 48";
         }
-        char buf[640];
+        if (global_color_match_bridge().global_snapshot().mode != 0) {
+            AutoColorStreamSnapshot cms{};
+            const uint16_t asid = d->active_stream_id.load(std::memory_order_relaxed);
+            if (asid != 0u && global_color_match_bridge().find_stream_by_ip_or_id("", asid, cms)) {
+                if (cms.is_master) {
+                    health_str += " | ★ ЕТАЛОН";
+                } else if (cms.grade_active || cms.phys_caps_mask != 0u) {
+                    char cm_buf[96];
+                    if (cms.hdmi_raw_only) {
+                        std::snprintf(cm_buf, sizeof(cm_buf), " | 🎨 Авто GPU dE %.3f", double(cms.delta_e_ok));
+                    } else {
+                        std::snprintf(cm_buf, sizeof(cm_buf), " | 🎨 Авто EV %+.1f · %uK · dE %.3f",
+                                      double(cms.applied_ev_x100) * 0.01,
+                                      unsigned(cms.applied_wb_k ? cms.applied_wb_k : 5500u),
+                                      double(cms.delta_e_ok));
+                    }
+                    health_str += cm_buf;
+                }
+            }
+        }
+        char buf[720];
         std::snprintf(buf, sizeof(buf),
                       "Роль: %s | %.0f fps | QDel P99: %.1f мс | EW-RLC: +%llu | Lip-Sync: ~%.0f мс%s%s",
                       role_str.c_str(),
@@ -1100,7 +1149,13 @@ void src_update(void* data, obs_data_t* settings) {
             if (d->ullc_started.load(std::memory_order_acquire)) {
                 d->ullc_engine.set_obs_tally_state(1u);
             }
+            if (const uint16_t sid = d->active_stream_id.load(std::memory_order_relaxed); sid != 0u) {
+                global_color_match_bridge().update_stream_pgm(sid, false);
+            }
 #endif
+            if (const uint16_t lsid = d->active_cpu_lvsp_sid.load(std::memory_order_relaxed); lsid != 0u) {
+                global_color_match_bridge().update_stream_pgm(lsid, false);
+            }
         }
 
         if (!d->playout_initialized) {
@@ -1203,6 +1258,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
         uint16_t running_stream_id = 0;
         std::string resolved_uuid;
         std::string resolved_ip;
+        std::string resolved_name;
         uint16_t resolved_lvsp_port = 5029;
         bool resolved_supports_ullc = true;
         bool sent_lvsp_start = false;
@@ -1250,7 +1306,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
             bool audio_en = true, pvw_eco = true, saved_has_ullc = true;
             uint32_t on_air_kbps = 35000;
             uint64_t cfg_rev = 0;
-            std::string cam_sel, manual_ip, s_uuid, s_ip;
+            std::string cam_sel, manual_ip, s_uuid, s_ip, s_name;
             uint16_t s_lvsp_port = 5029;
             {
                 std::lock_guard<std::mutex> lk(d->cfg_mu);
@@ -1268,6 +1324,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                 manual_ip = d->manual_ip;
                 s_uuid = d->saved_uuid;
                 s_ip = d->saved_ip;
+                s_name = d->saved_name;
                 s_lvsp_port = d->saved_lvsp_port;
                 saved_has_ullc = d->saved_has_ullc;
             }
@@ -1280,6 +1337,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                 last_cam_sel_key = cam_key;
                 resolved_uuid.clear();
                 resolved_ip.clear();
+                resolved_name.clear();
                 last_disc_tp = loop_now - std::chrono::seconds(5);
             }
 
@@ -1294,10 +1352,12 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                             LV_DiscoveredCamera q{};
                             if (lv_camera_query_ip(manual_ip.c_str(), 5029, &q, 150) == 0 && q.uuid[0]) {
                                 resolved_uuid = q.uuid;
+                                resolved_name = q.name[0] ? q.name : "";
                                 resolved_lvsp_port = q.lvsp_port ? q.lvsp_port : 5029;
                                 resolved_supports_ullc = (q.supports_ullc != 0);
                             } else {
                                 resolved_uuid = manual_ip;
+                                resolved_name = "Camera " + manual_ip;
                                 resolved_lvsp_port = 5029;
                                 resolved_supports_ullc = true;
                             }
@@ -1305,6 +1365,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                     }
                 } else if (cam_sel.rfind("uuid:", 0) == 0) {
                     resolved_uuid = cam_sel.substr(5);
+                    if (resolved_name.empty() && !s_name.empty()) resolved_name = s_name;
                     if (resolved_ip.empty() && !s_ip.empty()) {
                         resolved_ip = s_ip;
                         resolved_lvsp_port = s_lvsp_port ? s_lvsp_port : 5029;
@@ -1317,6 +1378,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                         for (const auto& c : cams) {
                             if (c.uuid == resolved_uuid) {
                                 resolved_ip = c.ip;
+                                if (!c.name.empty()) resolved_name = c.name;
                                 resolved_lvsp_port = c.lvsp_port;
                                 resolved_supports_ullc = c.supports_ullc;
                                 break;
@@ -1344,6 +1406,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                 for (const auto& c : cams) {
                                     if (c.uuid == resolved_uuid) {
                                         resolved_ip = c.ip;
+                                        if (!c.name.empty()) resolved_name = c.name;
                                         resolved_lvsp_port = c.lvsp_port;
                                         resolved_supports_ullc = c.supports_ullc;
                                         matched_existing = true;
@@ -1359,6 +1422,7 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                         d->active_stream_id.store(cand_sid, std::memory_order_relaxed);
                                         resolved_uuid = c.uuid;
                                         resolved_ip = c.ip;
+                                        resolved_name = c.name;
                                         resolved_lvsp_port = c.lvsp_port;
                                         resolved_supports_ullc = c.supports_ullc;
                                         break;
@@ -1411,6 +1475,19 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                     }
 
                     if (d->ullc_started.load(std::memory_order_acquire)) {
+                        if (running_stream_id != 0u) {
+                            const std::string disp_name = !resolved_name.empty() ? resolved_name
+                                                          : (!s_name.empty() ? s_name : resolved_uuid);
+                            const bool is_pgm_now = (d->tally_state.load(std::memory_order_relaxed) >= 2u) ||
+                                                    d->active_on_pgm.load(std::memory_order_relaxed);
+                            global_color_match_bridge().register_stream(
+                                running_stream_id,
+                                resolved_ip,
+                                resolved_lvsp_port ? resolved_lvsp_port : 5029u,
+                                disp_name,
+                                is_pgm_now,
+                                false);
+                        }
                         const auto st = d->ullc_engine.stats();
                         if (!st.is_primary) {
                             // Secondary consumer: Zero-Copy SHM only; NEVER send duplicate LVSP_ULLC_START
@@ -1528,6 +1605,23 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                         break;
                                     } else {
                                         break;
+                                    }
+                                }
+                                // Drain Studio Auto Camera Match physical ISP/UVC feedback (0x5A)
+                                if (lvsp_client) {
+                                    for (int cpoll = 0; cpoll < 4; ++cpoll) {
+                                        LV_UllcPhysColorTelemetry cst{};
+                                        const int cr = lv_ullc_pc_client_poll_phys_color_state(lvsp_client, &cst);
+                                        if (cr == 1) {
+                                            global_color_match_bridge().publish_lvsp_phys_state(
+                                                cst.stream_id ? cst.stream_id : running_stream_id,
+                                                cst.phys_caps_mask, cst.limit_flags,
+                                                cst.studio_match_role, cst.antibanding_50hz,
+                                                cst.applied_ev_x100, cst.applied_wb_kelvin, cst.applied_wb_tint,
+                                                cst.min_ev_x100, cst.max_ev_x100, cst.applied_ctrl_seq);
+                                        } else {
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -1806,6 +1900,28 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                 uint32_t(std::max(0, active_slot)), frame_buf, w, h, last_seq);
 
             if (got_frame && w > 0 && h > 0) {
+                const uint32_t uslot = uint32_t(std::max(0, active_slot));
+                uint16_t msid = uint16_t(40000u + (uslot & 0x0FFFu));
+                std::string m_ip;
+                std::string m_label = "LVSP CAM " + std::to_string(uslot + 1u);
+                if ((last_seq % 30ull) == 1ull || d->active_cpu_lvsp_sid.load(std::memory_order_relaxed) == 0u) {
+                    const auto cam_slots = global_backend().multicam_slots();
+                    if (uslot < cam_slots.size()) {
+                        m_ip = cam_slots[uslot].sender_ip;
+                        if (!cam_slots[uslot].label.empty()) m_label = cam_slots[uslot].label;
+                    }
+#ifdef OBS_LANVID_HAS_SDK
+                    if (!m_ip.empty()) {
+                        const std::string key = "lvsp-hub:" + m_ip;
+                        const uint16_t hsid = lv_ullc_stream_id_from_uuid(key.c_str());
+                        if (hsid != 0u) msid = hsid;
+                    }
+#endif
+                    d->active_cpu_lvsp_sid.store(msid, std::memory_order_relaxed);
+                    const bool is_pgm_now = (d->tally_state.load(std::memory_order_relaxed) >= 2u) ||
+                                            d->active_on_pgm.load(std::memory_order_relaxed);
+                    global_color_match_bridge().register_stream(msid, m_ip, 0, m_label, is_pgm_now, true);
+                }
                 stage_cpu_video_frame(d, frame_buf.data(), uint32_t(w * 4), uint32_t(w), uint32_t(h), false, true);
                 last_live_tp = std::chrono::steady_clock::now();
             }
@@ -1912,7 +2028,13 @@ void src_activate(void* data) {
         if (d->ullc_started.load(std::memory_order_acquire)) {
             d->ullc_engine.set_obs_tally_state(2u);
         }
+        if (const uint16_t sid = d->active_stream_id.load(std::memory_order_relaxed); sid != 0u) {
+            global_color_match_bridge().update_stream_pgm(sid, true);
+        }
 #endif
+        if (const uint16_t lsid = d->active_cpu_lvsp_sid.load(std::memory_order_relaxed); lsid != 0u) {
+            global_color_match_bridge().update_stream_pgm(lsid, true);
+        }
     }
 }
 
@@ -1931,7 +2053,13 @@ void src_deactivate(void* data) {
         if (d->ullc_started.load(std::memory_order_acquire)) {
             d->ullc_engine.set_obs_tally_state(1u);
         }
+        if (const uint16_t sid = d->active_stream_id.load(std::memory_order_relaxed); sid != 0u) {
+            global_color_match_bridge().update_stream_pgm(sid, false);
+        }
 #endif
+        if (const uint16_t lsid = d->active_cpu_lvsp_sid.load(std::memory_order_relaxed); lsid != 0u) {
+            global_color_match_bridge().update_stream_pgm(lsid, false);
+        }
     }
 }
 
@@ -2250,11 +2378,18 @@ void sync_lanvid_unified_sources_tally(const std::set<obs_source_t*>& pgm_source
             next_tally = 1u;  // PreviewOffAir
         }
         d->tally_state.store(next_tally, std::memory_order_release);
+        const bool is_pgm = (next_tally >= 2u);
 #if defined(_WIN32) && defined(OBS_LANVID_HAS_ULLC_D3D11)
         if (d->ullc_started.load(std::memory_order_acquire)) {
             d->ullc_engine.set_obs_tally_state(next_tally);
         }
+        if (const uint16_t sid = d->active_stream_id.load(std::memory_order_relaxed); sid != 0u) {
+            global_color_match_bridge().update_stream_pgm(sid, is_pgm);
+        }
 #endif
+        if (const uint16_t lsid = d->active_cpu_lvsp_sid.load(std::memory_order_relaxed); lsid != 0u) {
+            global_color_match_bridge().update_stream_pgm(lsid, is_pgm);
+        }
     }
 }
 

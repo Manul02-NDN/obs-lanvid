@@ -15,6 +15,10 @@ jobs:
         with:
           repository: Manul02-NDN/lanvid
           path: .deps/lanvid-src
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ullc-codec
+          path: .deps/ullc-codec
       - name: Install OBS & Qt6 development packages
         run: |
           sudo apt-get update
@@ -33,7 +37,7 @@ jobs:
           cmake --install .deps/lanvid-build
       - name: Configure, Build & Test
         run: |
-          cmake --preset linux-x86_64 -DOBS_LANVID_ENABLE_SDK=ON -DLANVID_SDK_DIR="$PWD/.deps/lanvid-sdk"
+          cmake --preset linux-x86_64 -DOBS_LANVID_ENABLE_SDK=ON -DLANVID_SDK_DIR="$PWD/.deps/lanvid-sdk" -DULLC_CODEC_DIR="$PWD/.deps/ullc-codec"
           cmake --build --preset linux-x86_64 --parallel
           ctest --test-dir build-linux --output-on-failure
       - name: Package
@@ -56,6 +60,10 @@ jobs:
         with:
           repository: Manul02-NDN/lanvid
           path: .deps/lanvid-src
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ullc-codec
+          path: .deps/ullc-codec
       - name: Install ninja, fetch obs-deps Qt6, OBS 31.1.1 headers & OBS.app
         run: |
           command -v ninja >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install ninja
@@ -83,7 +91,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DOBS_APP_PATH=/tmp/obs-mnt/OBS.app \
             -DOBS_LANVID_ENABLE_SDK=ON \
-            -DLANVID_SDK_DIR="$PWD/.deps/lanvid-sdk"
+            -DLANVID_SDK_DIR="$PWD/.deps/lanvid-sdk" \
+            -DULLC_CODEC_DIR="$PWD/.deps/ullc-codec"
           cmake --build build-macos --parallel
           ctest --test-dir build-macos --output-on-failure
       - name: Detach OBS DMG
@@ -98,6 +107,10 @@ jobs:
         with:
           repository: Manul02-NDN/lanvid
           path: .deps/lanvid-src
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ullc-codec
+          path: .deps/ullc-codec
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -122,7 +135,7 @@ jobs:
       - name: Configure, Build & Test UI Library + Preview (Live SDK)
         shell: pwsh
         run: |
-          cmake --preset windows-x64 -DOBS_LANVID_BUILD_PLUGIN=OFF -DOBS_LANVID_ENABLE_SDK=ON "-DLANVID_SDK_DIR=$PWD/.deps/lanvid-sdk"
+          cmake --preset windows-x64 -DOBS_LANVID_BUILD_PLUGIN=OFF -DOBS_LANVID_ENABLE_SDK=ON "-DLANVID_SDK_DIR=$PWD/.deps/lanvid-sdk" "-DULLC_CODEC_DIR=$PWD/.deps/ullc-codec"
           cmake --build --preset windows-x64 --parallel
           $env:PATH = "$PWD\.deps\qt6\bin;$PWD\.deps\lanvid-sdk\bin;$env:PATH"
           ctest --test-dir build-win64 -C RelWithDebInfo --output-on-failure

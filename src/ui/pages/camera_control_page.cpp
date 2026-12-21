@@ -2,9 +2,12 @@
 
 #include <QColorDialog>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QVBoxLayout>
+#include <cmath>
 
 #include "core/lanvid_i18n.hpp"
 #include "ui/theme/lanvid_theme.hpp"
@@ -29,6 +32,115 @@ CameraControlPage::CameraControlPage(ILanVidBackend& backend, QWidget* parent)
                                "Remote Camera Control & Video Config Sync"), content);
     title->setProperty("role", "pageTitle");
     root->addWidget(title);
+
+    // ---- Studio Auto Camera Match Card ----
+    auto* cm_card = make_card(
+        content,
+        L("Автозведення камер (Studio Auto Camera Match)", "Studio Auto Camera Match"),
+        L("Гібридне фізичне (ISP/UVC експозиція + баланс білого) та віртуальне GPU Oklab зведення всіх камер під обрану еталонну камеру.",
+          "Hybrid physical (ISP/UVC exposure + white balance) and virtual GPU Oklab matching of all cameras to a chosen Reference camera."));
+    auto* cm_lay = qobject_cast<QVBoxLayout*>(cm_card->layout());
+
+    auto* cm_top_row = new QHBoxLayout();
+    cm_top_row->setSpacing(8);
+    cm_mode_combo_ = new QComboBox(cm_card);
+    cm_mode_combo_->addItem(L("Вимк.", "Off"), 0);
+    cm_mode_combo_->addItem(L("Звести 1 раз (Match & Lock)", "One-Shot Match & Lock"), 1);
+    cm_mode_combo_->addItem(L("Безперервно (Live)", "Continuous Live"), 2);
+    cm_mode_combo_->addItem(L("Авто-нормалізація", "Neutral Auto"), 3);
+
+    cm_master_combo_ = new QComboBox(cm_card);
+    cm_master_combo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    cm_master_combo_->setMinimumContentsLength(14);
+
+    cm_match_now_btn_ = new QPushButton(L("⚡ Звести всі під еталон", "⚡ Match & Lock All"), cm_card);
+    cm_match_now_btn_->setProperty("btn", "primary");
+    cm_reset_all_btn_ = new QPushButton(L("Скинути всі", "Reset All"), cm_card);
+    cm_leader_badge_ = make_badge(L("Вимк.", "Off"), "stby", cm_card);
+
+    cm_top_row->addWidget(new QLabel(L("Режим:", "Mode:"), cm_card));
+    cm_top_row->addWidget(cm_mode_combo_);
+    cm_top_row->addWidget(new QLabel(L("★ Еталон:", "★ Master:"), cm_card));
+    cm_top_row->addWidget(cm_master_combo_, 1);
+    cm_top_row->addWidget(cm_match_now_btn_);
+    cm_top_row->addWidget(cm_reset_all_btn_);
+    cm_top_row->addWidget(cm_leader_badge_);
+    cm_lay->addLayout(cm_top_row);
+
+    cm_allow_phys_chk_ = new QCheckBox(
+        L("Фізичне керування ISP/UVC (Експозиція EV + Баланс білого 50 Гц) + точне доведення GPU Oklab",
+          "Physical ISP/UVC control (Exposure EV + 50 Hz White Balance) + virtual GPU Oklab refinement"),
+        cm_card);
+    cm_allow_phys_chk_->setChecked(true);
+    cm_lay->addWidget(cm_allow_phys_chk_);
+
+    auto* cm_insp_row = new QHBoxLayout();
+    cm_insp_row->setSpacing(8);
+    cm_stream_combo_ = new QComboBox(cm_card);
+    cm_stream_combo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    cm_stream_combo_->setMinimumContentsLength(14);
+    cm_roi_combo_ = new QComboBox(cm_card);
+    cm_roi_combo_->addItem(L("ROI: Весь кадр (100%)", "ROI: Full Frame (100%)"), 0);
+    cm_roi_combo_->addItem(L("ROI: Центр 50%", "ROI: Center 50%"), 1);
+    cm_roi_combo_->addItem(L("ROI: Портрет / Обличчя", "ROI: Portrait / Face"), 2);
+    cm_roi_combo_->addItem(L("ROI: Нижня половина", "ROI: Lower Half"), 3);
+    cm_roi_combo_->addItem(L("ROI: Власна рамка (Монітор)", "ROI: Custom Rect (Monitor)"), 4);
+    cm_stream_info_lbl_ = new QLabel(L("Очікування активних потоків ULLC / LVSP...", "Waiting for active ULLC / LVSP streams..."), cm_card);
+    cm_stream_info_lbl_->setProperty("role", "muted");
+    cm_reset_cam_btn_ = new QPushButton(L("Скинути камеру", "Reset Camera"), cm_card);
+    cm_reset_cam_btn_->setProperty("compact", true);
+
+    cm_insp_row->addWidget(new QLabel(L("Інспектор камери:", "Camera Inspector:"), cm_card));
+    cm_insp_row->addWidget(cm_stream_combo_, 1);
+    cm_insp_row->addWidget(cm_roi_combo_);
+    cm_insp_row->addWidget(cm_stream_info_lbl_, 1);
+    cm_insp_row->addWidget(cm_reset_cam_btn_);
+    cm_lay->addLayout(cm_insp_row);
+
+    auto make_trim_slider = [&](int min_v, int max_v, int def_v, QSlider*& out_s, QLabel*& out_l) {
+        auto* row = new QHBoxLayout();
+        row->setSpacing(6);
+        out_s = new QSlider(Qt::Horizontal, cm_card);
+        out_s->setRange(min_v, max_v);
+        out_s->setValue(def_v);
+        out_l = new QLabel("0", cm_card);
+        out_l->setMinimumWidth(52);
+        row->addWidget(out_s, 1);
+        row->addWidget(out_l);
+        return row;
+    };
+
+    auto* cm_grid = new QGridLayout();
+    cm_grid->setHorizontalSpacing(14);
+    cm_grid->setVerticalSpacing(6);
+    cm_grid->addWidget(new QLabel(L("Сила зведення:", "Match Strength:"), cm_card), 0, 0);
+    cm_grid->addLayout(make_trim_slider(0, 100, 100, cm_strength_slider_, cm_strength_val_), 0, 1);
+    cm_grid->addWidget(new QLabel(L("Поправка EV:", "EV Trim:"), cm_card), 0, 2);
+    cm_grid->addLayout(make_trim_slider(-150, 150, 0, cm_ev_slider_, cm_ev_val_), 0, 3);
+
+    cm_grid->addWidget(new QLabel(L("Теплота (ББ):", "Warmth Trim:"), cm_card), 1, 0);
+    cm_grid->addLayout(make_trim_slider(-100, 100, 0, cm_temp_slider_, cm_temp_val_), 1, 1);
+    cm_grid->addWidget(new QLabel(L("Відтінок (Tint):", "Tint Trim:"), cm_card), 1, 2);
+    cm_grid->addLayout(make_trim_slider(-100, 100, 0, cm_tint_slider_, cm_tint_val_), 1, 3);
+
+    cm_grid->addWidget(new QLabel(L("Контраст:", "Contrast Trim:"), cm_card), 2, 0);
+    cm_grid->addLayout(make_trim_slider(-50, 50, 0, cm_contrast_slider_, cm_contrast_val_), 2, 1);
+    cm_grid->addWidget(new QLabel(L("Насиченість:", "Saturation Trim:"), cm_card), 2, 2);
+    cm_grid->addLayout(make_trim_slider(-50, 50, 0, cm_sat_slider_, cm_sat_val_), 2, 3);
+    cm_lay->addLayout(cm_grid);
+
+    auto* cm_flags_row = new QHBoxLayout();
+    cm_flags_row->setSpacing(14);
+    cm_virtual_only_chk_ = new QCheckBox(L("Лише віртуальний GPU (без команд ISP/UVC)", "Virtual GPU Only (no ISP/UVC commands)"), cm_card);
+    cm_split_chk_ = new QCheckBox(L("До / Після (Split-Screen — лише поза ефіром PVW)", "Before / After Split (PVW off-air only)"), cm_card);
+    cm_bypass_chk_ = new QCheckBox(L("Тимчасово вимкнути для камери (Bypass)", "Bypass for this camera"), cm_card);
+    cm_flags_row->addWidget(cm_virtual_only_chk_);
+    cm_flags_row->addWidget(cm_split_chk_);
+    cm_flags_row->addWidget(cm_bypass_chk_);
+    cm_flags_row->addStretch();
+    cm_lay->addLayout(cm_flags_row);
+
+    root->addWidget(cm_card);
 
     // Camera target selector bar
     auto* sel_card = make_card(content);
@@ -255,6 +367,76 @@ CameraControlPage::CameraControlPage(ILanVidBackend& backend, QWidget* parent)
     });
     connect(apply_sync_btn, &QPushButton::clicked, this, [this]() { sendVideoConfigSync(); });
 
+    // Studio Auto Camera Match signals
+    connect(cm_mode_combo_, &QComboBox::currentIndexChanged, this, [this]() {
+        if (cm_loading_) return;
+        global_color_match_bridge().set_mode(cm_mode_combo_->currentData().toInt());
+        persistAutoColorGlobals();
+        refreshAutoColorMatchUi();
+    });
+    connect(cm_master_combo_, &QComboBox::currentIndexChanged, this, [this]() {
+        if (cm_loading_) return;
+        const uint16_t msid = uint16_t(cm_master_combo_->currentData().toUInt());
+        if (msid != 0u) {
+            global_color_match_bridge().set_master_stream_id(msid);
+            persistAutoColorGlobals();
+            refreshAutoColorMatchUi();
+        }
+    });
+    connect(cm_match_now_btn_, &QPushButton::clicked, this, [this]() {
+        global_color_match_bridge().trigger_one_shot();
+        persistAutoColorGlobals();
+        refreshAutoColorMatchUi();
+    });
+    connect(cm_reset_all_btn_, &QPushButton::clicked, this, [this]() {
+        global_color_match_bridge().trigger_reset_all();
+        persistAutoColorGlobals();
+        refreshAutoColorMatchUi();
+    });
+    connect(cm_allow_phys_chk_, &QCheckBox::toggled, this, [this](bool on) {
+        if (cm_loading_) return;
+        global_color_match_bridge().set_allow_physical(on);
+        persistAutoColorGlobals();
+    });
+    connect(cm_stream_combo_, &QComboBox::currentIndexChanged, this, [this]() {
+        if (cm_loading_) return;
+        const uint16_t sid = uint16_t(cm_stream_combo_->currentData().toUInt());
+        cm_loaded_sid_ = 0u;
+        loadSelectedAutoColorTrim(sid);
+    });
+    connect(cm_roi_combo_, &QComboBox::currentIndexChanged, this, [this]() {
+        if (cm_loading_) return;
+        pushAutoColorTrim();
+    });
+    for (QSlider* sl : {cm_strength_slider_, cm_ev_slider_, cm_temp_slider_,
+                        cm_tint_slider_, cm_contrast_slider_, cm_sat_slider_}) {
+        connect(sl, &QSlider::valueChanged, this, [this]() { pushAutoColorTrim(); });
+    }
+    connect(cm_virtual_only_chk_, &QCheckBox::toggled, this, [this]() { pushAutoColorTrim(); });
+    connect(cm_split_chk_, &QCheckBox::toggled, this, [this]() { pushAutoColorTrim(); });
+    connect(cm_bypass_chk_, &QCheckBox::toggled, this, [this]() { pushAutoColorTrim(); });
+    connect(cm_reset_cam_btn_, &QPushButton::clicked, this, [this]() {
+        const uint16_t sid = uint16_t(cm_stream_combo_->currentData().toUInt());
+        if (sid != 0u) {
+            global_color_match_bridge().reset_stream(sid);
+            cm_loaded_sid_ = 0u;
+            loadSelectedAutoColorTrim(sid);
+            refreshAutoColorMatchUi();
+        }
+    });
+
+    cm_timer_ = new QTimer(this);
+    cm_timer_->setInterval(300);
+    connect(cm_timer_, &QTimer::timeout, this, [this]() {
+        if (!backend_.is_live_sdk()) {
+            global_color_match_bridge().tick_service();
+        }
+        if (isVisible()) {
+            refreshAutoColorMatchUi();
+        }
+    });
+    cm_timer_->start();
+
     refresh();
 }
 
@@ -397,6 +579,226 @@ void CameraControlPage::refresh() {
                                      .arg(ic.bound_port ? ic.bound_port : tcfg.bind_port));
             set_badge_role(sync_badge_, "stby");
         }
+    }
+
+    refreshAutoColorMatchUi();
+}
+
+void CameraControlPage::persistAutoColorGlobals() {
+    const auto gs = global_color_match_bridge().global_snapshot();
+    auto s = backend_.settings();
+    s.auto_color_match.mode = gs.mode;
+    if (gs.master_stream_id != 0u) {
+        s.auto_color_match.master_stream_id = gs.master_stream_id;
+    }
+    s.auto_color_match.allow_physical_ctrl = gs.allow_physical;
+    backend_.apply_settings(s);
+}
+
+void CameraControlPage::loadSelectedAutoColorTrim(uint16_t stream_id) {
+    if (stream_id == 0u) return;
+    const auto streams = global_color_match_bridge().list_streams();
+    const AutoColorStreamSnapshot* found = nullptr;
+    for (const auto& s : streams) {
+        if (s.stream_id == stream_id) {
+            found = &s;
+            break;
+        }
+    }
+    if (!found) return;
+    cm_loading_ = true;
+    cm_loaded_sid_ = stream_id;
+    for (int k = 0; k < 4; ++k) cm_custom_roi_[k] = found->trim.roi_rect[k];
+
+    auto near_rect = [&](float x0, float y0, float x1, float y1) {
+        return std::fabs(found->trim.roi_rect[0] - x0) < 0.02f &&
+               std::fabs(found->trim.roi_rect[1] - y0) < 0.02f &&
+               std::fabs(found->trim.roi_rect[2] - x1) < 0.02f &&
+               std::fabs(found->trim.roi_rect[3] - y1) < 0.02f;
+    };
+    int roi_idx = 4;
+    if (near_rect(0.0f, 0.0f, 1.0f, 1.0f)) roi_idx = 0;
+    else if (near_rect(0.25f, 0.25f, 0.75f, 0.75f)) roi_idx = 1;
+    else if (near_rect(0.30f, 0.15f, 0.70f, 0.80f)) roi_idx = 2;
+    else if (near_rect(0.15f, 0.45f, 0.85f, 0.95f)) roi_idx = 3;
+    cm_roi_combo_->setCurrentIndex(roi_idx);
+
+    cm_strength_slider_->setValue(int(std::round(found->trim.strength * 100.0f)));
+    cm_strength_val_->setText(QString("%1%").arg(cm_strength_slider_->value()));
+    cm_ev_slider_->setValue(int(std::round(found->trim.ev_trim * 100.0f)));
+    cm_ev_val_->setText(QString("%1%2 EV").arg(found->trim.ev_trim >= 0.0f ? "+" : "")
+                            .arg(double(found->trim.ev_trim), 0, 'f', 2));
+    cm_temp_slider_->setValue(int(std::round(found->trim.temp_trim * 100.0f)));
+    cm_temp_val_->setText(QString::number(double(found->trim.temp_trim), 'f', 2));
+    cm_tint_slider_->setValue(int(std::round(found->trim.tint_trim * 100.0f)));
+    cm_tint_val_->setText(QString::number(double(found->trim.tint_trim), 'f', 2));
+    cm_contrast_slider_->setValue(int(std::round(found->trim.contrast_trim * 100.0f)));
+    cm_contrast_val_->setText(QString::number(double(found->trim.contrast_trim), 'f', 2));
+    cm_sat_slider_->setValue(int(std::round(found->trim.saturation_trim * 100.0f)));
+    cm_sat_val_->setText(QString::number(double(found->trim.saturation_trim), 'f', 2));
+
+    cm_virtual_only_chk_->setChecked(found->trim.virtual_only);
+    cm_split_chk_->setEnabled(!found->is_on_air_pgm);
+    cm_split_chk_->setChecked(!found->is_on_air_pgm && found->trim.preview_split);
+    cm_bypass_chk_->setChecked(found->trim.bypass);
+    cm_loading_ = false;
+}
+
+void CameraControlPage::pushAutoColorTrim() {
+    if (cm_loading_) return;
+    const uint16_t sid = uint16_t(cm_stream_combo_->currentData().toUInt());
+    if (sid == 0u) return;
+
+    AutoColorStreamTrim tr{};
+    switch (cm_roi_combo_->currentData().toInt()) {
+        case 0: tr.roi_rect[0] = 0.0f;  tr.roi_rect[1] = 0.0f;  tr.roi_rect[2] = 1.0f;  tr.roi_rect[3] = 1.0f;  break;
+        case 1: tr.roi_rect[0] = 0.25f; tr.roi_rect[1] = 0.25f; tr.roi_rect[2] = 0.75f; tr.roi_rect[3] = 0.75f; break;
+        case 2: tr.roi_rect[0] = 0.30f; tr.roi_rect[1] = 0.15f; tr.roi_rect[2] = 0.70f; tr.roi_rect[3] = 0.80f; break;
+        case 3: tr.roi_rect[0] = 0.15f; tr.roi_rect[1] = 0.45f; tr.roi_rect[2] = 0.85f; tr.roi_rect[3] = 0.95f; break;
+        default:
+            for (int k = 0; k < 4; ++k) tr.roi_rect[k] = cm_custom_roi_[k];
+            break;
+    }
+    for (int k = 0; k < 4; ++k) cm_custom_roi_[k] = tr.roi_rect[k];
+
+    tr.strength        = float(cm_strength_slider_->value()) * 0.01f;
+    tr.ev_trim         = float(cm_ev_slider_->value()) * 0.01f;
+    tr.temp_trim       = float(cm_temp_slider_->value()) * 0.01f;
+    tr.tint_trim       = float(cm_tint_slider_->value()) * 0.01f;
+    tr.contrast_trim   = float(cm_contrast_slider_->value()) * 0.01f;
+    tr.saturation_trim = float(cm_sat_slider_->value()) * 0.01f;
+    tr.virtual_only    = cm_virtual_only_chk_->isChecked();
+    tr.preview_split   = cm_split_chk_->isEnabled() && cm_split_chk_->isChecked();
+    tr.bypass          = cm_bypass_chk_->isChecked();
+
+    cm_strength_val_->setText(QString("%1%").arg(cm_strength_slider_->value()));
+    cm_ev_val_->setText(QString("%1%2 EV").arg(tr.ev_trim >= 0.0f ? "+" : "").arg(double(tr.ev_trim), 0, 'f', 2));
+    cm_temp_val_->setText(QString::number(double(tr.temp_trim), 'f', 2));
+    cm_tint_val_->setText(QString::number(double(tr.tint_trim), 'f', 2));
+    cm_contrast_val_->setText(QString::number(double(tr.contrast_trim), 'f', 2));
+    cm_sat_val_->setText(QString::number(double(tr.saturation_trim), 'f', 2));
+
+    global_color_match_bridge().write_stream_trim(sid, tr);
+}
+
+void CameraControlPage::refreshAutoColorMatchUi() {
+    const auto gs = global_color_match_bridge().global_snapshot();
+    const auto streams = global_color_match_bridge().list_streams();
+
+    cm_loading_ = true;
+    const int midx = cm_mode_combo_->findData(gs.mode);
+    if (midx >= 0 && cm_mode_combo_->currentIndex() != midx) {
+        cm_mode_combo_->setCurrentIndex(midx);
+    }
+    if (cm_allow_phys_chk_->isChecked() != gs.allow_physical) {
+        cm_allow_phys_chk_->setChecked(gs.allow_physical);
+    }
+
+    if (gs.mode == 0) {
+        cm_leader_badge_->setText(L("Вимк.", "Off"));
+        set_badge_role(cm_leader_badge_, "stby");
+    } else if (gs.reference_hold) {
+        cm_leader_badge_->setText(L("Утримання еталона", "Reference Hold"));
+        set_badge_role(cm_leader_badge_, "warn");
+    } else if (gs.mode == 1 && gs.one_shot_stage == 2u) {
+        cm_leader_badge_->setText(L("Зафіксовано (Locked)", "Locked"));
+        set_badge_role(cm_leader_badge_, "ok");
+    } else if (gs.mode == 1 && gs.one_shot_stage == 1u) {
+        cm_leader_badge_->setText(L("Зведення ISP...", "Settling ISP..."));
+        set_badge_role(cm_leader_badge_, "warn");
+    } else {
+        cm_leader_badge_->setText(gs.self_is_leader
+                                      ? L("Активно · Лідер OBS", "Active · OBS Leader")
+                                      : L("Активно · Лідер Monitor", "Active · Monitor Leader"));
+        set_badge_role(cm_leader_badge_, "ok");
+    }
+
+    bool list_diff = (cm_master_combo_->count() != int(streams.size()));
+    if (!list_diff) {
+        for (int i = 0; i < int(streams.size()); ++i) {
+            if (cm_master_combo_->itemData(i).toUInt() != streams[size_t(i)].stream_id) {
+                list_diff = true;
+                break;
+            }
+        }
+    }
+
+    const uint16_t prev_insp_sid = uint16_t(cm_stream_combo_->currentData().toUInt());
+    if (list_diff) {
+        cm_master_combo_->clear();
+        cm_stream_combo_->clear();
+        for (const auto& s : streams) {
+            const QString label = QString("%1%2 (#%3)")
+                                      .arg(s.is_master ? "★ " : "")
+                                      .arg(QString::fromStdString(s.name))
+                                      .arg(s.stream_id);
+            cm_master_combo_->addItem(label, uint(s.stream_id));
+            cm_stream_combo_->addItem(label, uint(s.stream_id));
+        }
+        int sidx = cm_stream_combo_->findData(uint(prev_insp_sid));
+        if (sidx < 0 && cm_stream_combo_->count() > 0) sidx = 0;
+        if (sidx >= 0) cm_stream_combo_->setCurrentIndex(sidx);
+    } else {
+        for (int i = 0; i < int(streams.size()); ++i) {
+            const auto& s = streams[size_t(i)];
+            const QString label = QString("%1%2 (#%3)")
+                                      .arg(s.is_master ? "★ " : "")
+                                      .arg(QString::fromStdString(s.name))
+                                      .arg(s.stream_id);
+            if (cm_master_combo_->itemText(i) != label) cm_master_combo_->setItemText(i, label);
+            if (cm_stream_combo_->itemText(i) != label) cm_stream_combo_->setItemText(i, label);
+        }
+    }
+
+    const int master_idx = cm_master_combo_->findData(uint(gs.master_stream_id));
+    if (master_idx >= 0 && cm_master_combo_->currentIndex() != master_idx) {
+        cm_master_combo_->setCurrentIndex(master_idx);
+    }
+    cm_master_combo_->setEnabled(gs.mode != 3 && !streams.empty());
+
+    const uint16_t cur_sid = uint16_t(cm_stream_combo_->currentData().toUInt());
+    cm_loading_ = false;
+
+    if (cur_sid == 0u || streams.empty()) {
+        cm_stream_info_lbl_->setText(L("Немає активних потоків камер у SHM", "No active camera streams in SHM"));
+        return;
+    }
+
+    if (cm_loaded_sid_ != cur_sid) {
+        loadSelectedAutoColorTrim(cur_sid);
+    }
+
+    for (const auto& s : streams) {
+        if (s.stream_id != cur_sid) continue;
+        // Enforce PGM Live Broadcast guard on Split-Screen checkbox in real time
+        if (s.is_on_air_pgm) {
+            if (cm_split_chk_->isChecked() || cm_split_chk_->isEnabled()) {
+                QSignalBlocker blk(cm_split_chk_);
+                cm_split_chk_->setChecked(false);
+                cm_split_chk_->setEnabled(false);
+            }
+        } else if (!cm_split_chk_->isEnabled()) {
+            cm_split_chk_->setEnabled(true);
+        }
+
+        QString info;
+        if (s.is_master) {
+            info = L("★ ЕТАЛОННА КАМЕРА (0.000 dE)", "★ MASTER CAMERA (0.000 dE)");
+        } else if (s.hdmi_raw_only) {
+            info = QString("HDMI Raw → 100% GPU | dE: %1 → %2")
+                       .arg(double(s.raw_delta_e_ok), 0, 'f', 3)
+                       .arg(double(s.delta_e_ok), 0, 'f', 3);
+        } else {
+            info = QString("ISP EV %1%2 · %3K | dE: %4 → %5")
+                       .arg(s.applied_ev_x100 >= 0 ? "+" : "")
+                       .arg(double(s.applied_ev_x100) * 0.01, 0, 'f', 2)
+                       .arg(s.applied_wb_k ? s.applied_wb_k : 5500u)
+                       .arg(double(s.raw_delta_e_ok), 0, 'f', 3)
+                       .arg(double(s.delta_e_ok), 0, 'f', 3);
+        }
+        if (s.is_on_air_pgm) info += " · [PGM ON AIR]";
+        cm_stream_info_lbl_->setText(info);
+        break;
     }
 }
 

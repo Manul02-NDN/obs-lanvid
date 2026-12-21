@@ -37,6 +37,10 @@ jobs:
         with:
           repository: Manul02-NDN/lanvid
           path: .deps/lanvid-src
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ullc-codec
+          path: .deps/ullc-codec
       - name: Install tools & fetch OBS 31.1.1 + Qt6
         run: |
           command -v ninja >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install ninja
@@ -64,6 +68,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DOBS_APP_PATH=/tmp/obs-mnt/OBS.app \
             -DOBS_LANVID_ENABLE_SDK=ON \
+            -DULLC_CODEC_DIR="$PWD/.deps/ullc-codec" \
             -DLANVID_SDK_DIR="$PWD/.deps/lanvid-sdk"
           cmake --build build-macos --parallel
           ctest --test-dir build-macos --output-on-failure
@@ -113,6 +118,10 @@ jobs:
         with:
           repository: Manul02-NDN/lanvid
           path: .deps/lanvid-src
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ullc-codec
+          path: .deps/ullc-codec
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -131,7 +140,7 @@ jobs:
           cmake --install .deps/lanvid-build
       - name: Build, Test & Package Linux Plugin (.tar.gz)
         run: |
-          cmake --preset linux-x86_64 -DOBS_LANVID_ENABLE_SDK=ON -DLANVID_SDK_DIR="$PWD/.deps/lanvid-sdk"
+          cmake --preset linux-x86_64 -DOBS_LANVID_ENABLE_SDK=ON -DLANVID_SDK_DIR="$PWD/.deps/lanvid-sdk" -DULLC_CODEC_DIR="$PWD/.deps/ullc-codec"
           cmake --build --preset linux-x86_64 --parallel
           ctest --test-dir build-linux --output-on-failure
           mkdir -p "dist/obs-lanvid-v${V}-linux-x86_64"

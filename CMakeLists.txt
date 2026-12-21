@@ -34,6 +34,8 @@ endif()
 
 # ---- Core + Qt6 UI library (shared cleanly between OBS plugin, preview, and tests) ----
 set(LANVID_UI_CORE_SOURCES
+  src/core/color_match_bridge.hpp
+  src/core/color_match_bridge.cpp
   src/core/lanvid_backend.hpp
   src/core/lanvid_i18n.hpp
   src/core/lanvid_i18n.cpp
@@ -120,6 +122,12 @@ if(OBS_LANVID_ENABLE_SDK AND OBS_LANVID_SDK_FOUND)
   target_compile_definitions(lanvid_obs_ui PUBLIC OBS_LANVID_HAS_SDK=1)
 endif()
 
+if(EXISTS "${ULLC_CODEC_DIR}/libullc/include/ullc/color_match_solver.hpp")
+  target_include_directories(lanvid_obs_ui PUBLIC "${ULLC_CODEC_DIR}/libullc/include")
+  target_compile_definitions(lanvid_obs_ui PUBLIC OBS_LANVID_HAS_COLOR_MATCH=1)
+  message(STATUS "obs-lanvid: enabled Studio Auto Camera Match coordinator & perceptual Oklab grader")
+endif()
+
 # ---- OBS Studio Plugin Module ----
 if(OBS_LANVID_BUILD_PLUGIN)
   if(NOT TARGET OBS::libobs OR NOT TARGET OBS::obs-frontend-api)
@@ -152,7 +160,9 @@ if(OBS_LANVID_BUILD_PLUGIN)
 
   if(WIN32 AND OBS_LANVID_ENABLE_ULLC)
     if(NOT TARGET ullc_d3d11_receiver AND EXISTS "${ULLC_CODEC_DIR}/CMakeLists.txt")
+      set(ULLC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
       set(ULLC_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+      set(ULLC_BUILD_GPU_BENCH OFF CACHE BOOL "" FORCE)
       add_subdirectory("${ULLC_CODEC_DIR}" "${CMAKE_BINARY_DIR}/_ullc_codec" EXCLUDE_FROM_ALL)
     endif()
     if(TARGET ullc_d3d11_receiver)

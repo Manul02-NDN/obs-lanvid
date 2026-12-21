@@ -291,6 +291,12 @@ bool save_settings_to_file(const std::string& path, const PluginSettings& s) {
     vb["video_bus_name"] = QString::fromStdString(s.videobus.video_bus_name);
     root["videobus"] = vb;
 
+    QJsonObject acm;
+    acm["mode"] = s.auto_color_match.mode;
+    acm["master_stream_id"] = int(s.auto_color_match.master_stream_id);
+    acm["allow_physical_ctrl"] = s.auto_color_match.allow_physical_ctrl;
+    root["auto_color_match"] = acm;
+
     QSaveFile f(QString::fromStdString(path));
     if (!f.open(QIODevice::WriteOnly)) return false;
     f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
@@ -377,6 +383,14 @@ bool load_settings_from_file(const std::string& path, PluginSettings& out) {
         out.videobus.vcam_count = uint32_t(std::clamp(vb.value("vcam_count").toInt(4), 0, 8));
         out.videobus.vcam_placeholder = vb.value("vcam_placeholder").toBool(true);
         out.videobus.video_bus_name = vb.value("video_bus_name").toString("LanVidVideoBus_v1").toStdString();
+    }
+
+    const QJsonObject acm = root.value("auto_color_match").toObject();
+    if (!acm.isEmpty()) {
+        out.auto_color_match.mode = std::clamp(acm.value("mode").toInt(0), 0, 3);
+        out.auto_color_match.master_stream_id =
+            uint16_t(std::clamp(acm.value("master_stream_id").toInt(0), 0, 65535));
+        out.auto_color_match.allow_physical_ctrl = acm.value("allow_physical_ctrl").toBool(true);
     }
 
     return true;
