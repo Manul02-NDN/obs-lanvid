@@ -12,3 +12,5 @@ dist/
 compile_commands.json
 *.user
 *.swp
+
+.secrets/
