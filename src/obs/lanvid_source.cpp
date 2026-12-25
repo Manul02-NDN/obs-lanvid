@@ -42,6 +42,7 @@
 
 #include "core/color_match_bridge.hpp"
 #include "core/lanvid_backend.hpp"
+#include "core/studio_shm_audio_reader.hpp"
 
 namespace obs_lanvid::obs_integration {
 
@@ -68,6 +69,8 @@ constexpr const char* kPropResolution     = "ullc_resolution";     // 0=1080p, 1
 constexpr const char* kPropFps            = "ullc_fps";            // 0=Auto (Camera), 24, 25, 30, 50, 60
 constexpr const char* kPropSignalLoss     = "signal_loss_mode";    // 0=Hold Clean, 2=Transparent Black, 1=Standby Card
 constexpr const char* kPropAudioEnable    = "audio_enable";
+constexpr const char* kPropAudioRouting   = "audio_routing_bus";   // 0=Camera Mic (LVSP), 1=Auto Studio Bus, 2=CrossLink 256 Tap, 3=BroadcastDAW ChronoAV, 4=Legacy 64
+constexpr const char* kPropStudioStartCh  = "studio_bus_start_ch"; // 1..255
 constexpr const char* kPropMicSyncMs      = "mic_sync_offset_ms";  // -100 .. +150 ms
 constexpr const char* kPropSyncDelay      = "multicam_sync_delay_frames"; // 0 .. 4 frames @ 60 fps (0 .. 66.7 ms)
 constexpr const char* kPropPhotonEst      = "photon_to_obs_est";
@@ -192,6 +195,9 @@ struct LanVidSourceData {
     std::atomic<uint32_t> sync_delay_frames{0u};
     bool audio_enable = true;
     std::atomic<bool> audio_enable_atomic{true};
+    int audio_routing_bus = 0;         // 0=Camera Mic, 1=Auto Studio SHM, 2=CrossLink 256 Tap, 3=BroadcastDAW ChronoAV, 4=Legacy 64
+    uint32_t studio_bus_start_ch = 1u; // 1..255
+    StudioShmAudioReader studio_audio_reader;
     double audio_buffer_ms = 12.0;
     bool os_audio = false;
     bool auto_tally = true;
@@ -748,6 +754,9 @@ void update_property_visibility(obs_properties_t* props, obs_data_t* settings) {
     if (auto* p = obs_properties_get(props, kPropFps)) obs_property_set_visible(p, ullc_relevant);
     if (auto* p = obs_properties_get(props, kPropGroupCamCtrl)) obs_property_set_visible(p, ullc_relevant);
     if (auto* p = obs_properties_get(props, kPropGroupLegacy)) obs_property_set_visible(p, !ullc_relevant);
+
+    const int aud_route = int(obs_data_get_int(settings, kPropAudioRouting));
+    if (auto* p = obs_properties_get(props, kPropStudioStartCh)) obs_property_set_visible(p, aud_route > 0);
 }
 
 bool on_camera_or_proto_changed(void* data, obs_properties_t* props, obs_property_t* /*p*/, obs_data_t* settings) {
@@ -963,6 +972,8 @@ void src_get_defaults(obs_data_t* settings) {
     obs_data_set_default_int(settings, kPropFps, 0);             // 0 = Auto (respects camera's 24..60 fps selection)
     obs_data_set_default_int(settings, kPropSignalLoss, 0);      // Hold Last Clean Frame
     obs_data_set_default_bool(settings, kPropAudioEnable, true);
+    obs_data_set_default_int(settings, kPropAudioRouting, 0);    // 0 = Camera Microphone (LVSP) default
+    obs_data_set_default_int(settings, kPropStudioStartCh, 1);   // Ch 1–2
     obs_data_set_default_int(settings, kPropMicSyncMs, 45);      // +45 ms Lip-Sync default for ULLC
     obs_data_set_default_int(settings, kPropSyncDelay, 0);       // Gate M6.1: no multicam alignment delay
     obs_data_set_default_int(settings, kPropCamLens, -1);
@@ -1139,6 +1150,8 @@ void src_update(void* data, obs_data_t* settings) {
                                    std::memory_order_relaxed);
         d->audio_enable = obs_data_get_bool(settings, kPropAudioEnable);
         d->audio_enable_atomic.store(d->audio_enable, std::memory_order_relaxed);
+        d->audio_routing_bus = int(std::clamp<long long>(obs_data_get_int(settings, kPropAudioRouting), 0, 4));
+        d->studio_bus_start_ch = uint32_t(std::clamp<long long>(obs_data_get_int(settings, kPropStudioStartCh), 1, 255));
         d->audio_buffer_ms = obs_data_get_double(settings, kPropAudioBufferMs);
         d->os_audio = new_os_aud;
         d->auto_tally = obs_data_get_bool(settings, kPropAutoTally);
@@ -1303,6 +1316,8 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
 
         while (!d->stop.load(std::memory_order_acquire)) {
             int mode = 0, slot_cfg = -1, loss_mode = 0, proto = 0, ullc_res = 0, ullc_fps = 0;
+            int audio_route = 0;
+            uint32_t studio_start_ch = 1u;
             bool audio_en = true, pvw_eco = true, saved_has_ullc = true;
             uint32_t on_air_kbps = 35000;
             uint64_t cfg_rev = 0;
@@ -1314,6 +1329,8 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                 slot_cfg = d->slot_index;
                 loss_mode = d->signal_loss_mode;
                 audio_en = d->audio_enable;
+                audio_route = d->audio_routing_bus;
+                studio_start_ch = d->studio_bus_start_ch;
                 proto = d->protocol_codec;
                 ullc_res = d->ullc_resolution;
                 ullc_fps = d->ullc_fps;
@@ -1769,8 +1786,50 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                         }
                     }
 
-                    // Drain parallel 48 kHz camera microphone audio from Multi-Cam Hub (:5006) matched by camera IP
-                    if (audio_en) {
+                    // Drain either Studio SHM Bus (CrossLink ULAC-256 Tap / BroadcastDAW ChronoAV / Legacy 64) OR camera microphone (:5006)
+                    if (audio_en && audio_route > 0) {
+                        const StudioAudioBusMode smode = static_cast<StudioAudioBusMode>(audio_route - 1);
+                        const uint32_t first_ch = studio_start_ch > 0u ? (studio_start_ch - 1u) : 0u;
+                        const int64_t steady_ns = static_cast<int64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(loop_now.time_since_epoch()).count());
+                        if (d->ullc_started.load(std::memory_order_relaxed)) {
+                            const auto ust = d->ullc_engine.stats();
+                            const double lip_ms = ust.estimated_photon_to_obs_ms > 1.0 ? ust.estimated_photon_to_obs_ms : 59.0;
+                            const double align_ms = double(d->sync_delay_frames.load(std::memory_order_relaxed)) * (1000.0 / 60.0);
+                            d->studio_audio_reader.publish_video_latency_feedback(
+                                static_cast<int64_t>((lip_ms + align_ms) * 1e6),
+                                static_cast<int64_t>(obs_now_ns()),
+                                running_stream_id,
+                                steady_ns);
+                        }
+                        float shm_l[480]{}, shm_r[480]{};
+                        float* planes[2] = { shm_l, shm_r };
+                        for (int chunk = 0; chunk < 4; ++chunk) {
+                            const uint32_t got_shm = d->studio_audio_reader.read_planar_f32(smode, first_ch, 2u, planes, 480u, steady_ns);
+                            if (got_shm == 0u) break;
+                            tel_pcm_frames += got_shm;
+                            const uint32_t sr = d->studio_audio_reader.status().sample_rate > 0u
+                                                    ? d->studio_audio_reader.status().sample_rate : 48000u;
+                            const uint64_t cur_ns = obs_now_ns();
+                            const int64_t drift_ns = (audio_ts_ns == 0) ? 0 : int64_t(cur_ns) - int64_t(audio_ts_ns);
+                            if (audio_ts_ns == 0 || drift_ns > 100'000'000LL || drift_ns < -100'000'000LL) {
+                                audio_ts_ns = cur_ns;
+                            }
+                            obs_source_audio a{};
+                            a.data[0] = reinterpret_cast<const uint8_t*>(shm_l);
+                            a.data[1] = reinterpret_cast<const uint8_t*>(shm_r);
+                            a.frames = got_shm;
+                            a.samples_per_sec = sr;
+                            a.speakers = SPEAKERS_STEREO;
+                            a.format = AUDIO_FORMAT_FLOAT_PLANAR;
+                            a.timestamp = audio_ts_ns;
+                            obs_source_output_audio(d->source, &a);
+                            audio_ts_ns += (uint64_t(got_shm) * 1'000'000'000ull) / uint64_t(sr);
+                        }
+                        const auto ast = d->studio_audio_reader.status();
+                        d->ullc_engine.notify_audio_levels(std::max(ast.peak_dbfs_l, ast.peak_dbfs_r),
+                                                           std::min(ast.peak_dbfs_l, ast.peak_dbfs_r));
+                    } else if (audio_en) {
                         int audio_slot = -1;
                         const auto cam_slots = global_backend().multicam_slots();
                         for (const auto& s : cam_slots) {
@@ -1926,7 +1985,35 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                 last_live_tp = std::chrono::steady_clock::now();
             }
 
-            if (audio_en) {
+            if (audio_en && audio_route > 0) {
+                const StudioAudioBusMode smode = static_cast<StudioAudioBusMode>(audio_route - 1);
+                const uint32_t first_ch = studio_start_ch > 0u ? (studio_start_ch - 1u) : 0u;
+                const int64_t steady_ns = static_cast<int64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(loop_now.time_since_epoch()).count());
+                float shm_l[480]{}, shm_r[480]{};
+                float* planes[2] = { shm_l, shm_r };
+                for (int chunk = 0; chunk < 4; ++chunk) {
+                    const uint32_t got_shm = d->studio_audio_reader.read_planar_f32(smode, first_ch, 2u, planes, 480u, steady_ns);
+                    if (got_shm == 0u) break;
+                    const uint32_t sr = d->studio_audio_reader.status().sample_rate > 0u
+                                            ? d->studio_audio_reader.status().sample_rate : 48000u;
+                    const uint64_t cur_ns = obs_now_ns();
+                    const int64_t drift_ns = (audio_ts_ns == 0) ? 0 : int64_t(cur_ns) - int64_t(audio_ts_ns);
+                    if (audio_ts_ns == 0 || drift_ns > 100'000'000LL || drift_ns < -100'000'000LL) {
+                        audio_ts_ns = cur_ns;
+                    }
+                    obs_source_audio a{};
+                    a.data[0] = reinterpret_cast<const uint8_t*>(shm_l);
+                    a.data[1] = reinterpret_cast<const uint8_t*>(shm_r);
+                    a.frames = got_shm;
+                    a.samples_per_sec = sr;
+                    a.speakers = SPEAKERS_STEREO;
+                    a.format = AUDIO_FORMAT_FLOAT_PLANAR;
+                    a.timestamp = audio_ts_ns;
+                    obs_source_output_audio(d->source, &a);
+                    audio_ts_ns += (uint64_t(got_shm) * 1'000'000'000ull) / uint64_t(sr);
+                }
+            } else if (audio_en) {
                 for (int chunk = 0; chunk < 4; ++chunk) {
                     const int got_audio = global_backend().pop_multicam_audio_pcm16(
                         uint32_t(std::max(0, active_slot)), audio_pcm.data(), 480);
@@ -2236,8 +2323,19 @@ obs_properties_t* src_get_properties(void* data) {
     obs_property_list_add_int(loss, obs_module_text("LanVid.Source.SignalLoss.TransparentBlack"), 2);
     obs_property_list_add_int(loss, obs_module_text("LanVid.Source.SignalLoss.Standby"), 1);
 
-    // 6. Camera Microphone & Lip-Sync Offset
+    // 6. Camera Microphone / Studio Audio Bus & Lip-Sync Offset
     obs_properties_add_bool(props, kPropAudioEnable, obs_module_text("LanVid.Source.AudioEnable"));
+    obs_property_t* aud_rt = obs_properties_add_list(
+        props, kPropAudioRouting, obs_module_text("LanVid.Source.AudioRouting"),
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(aud_rt, obs_module_text("LanVid.Source.AudioRouting.CameraMic"), 0);
+    obs_property_list_add_int(aud_rt, obs_module_text("LanVid.StudioAudio.Mode.Auto"), 1);
+    obs_property_list_add_int(aud_rt, obs_module_text("LanVid.StudioAudio.Mode.CrossLink256"), 2);
+    obs_property_list_add_int(aud_rt, obs_module_text("LanVid.StudioAudio.Mode.BroadcastDaw"), 3);
+    obs_property_list_add_int(aud_rt, obs_module_text("LanVid.StudioAudio.Mode.Legacy64"), 4);
+    obs_property_set_modified_callback2(aud_rt, on_camera_or_proto_changed, d);
+    obs_properties_add_int(props, kPropStudioStartCh, obs_module_text("LanVid.StudioAudio.StartChannel"), 1, 255, 1);
+
     obs_properties_add_int_slider(props, kPropMicSyncMs, obs_module_text("LanVid.Source.MicSyncOffset"),
                                   -100, 150, 1);
     obs_property_t* sync_dly = obs_properties_add_int_slider(

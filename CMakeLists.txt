@@ -45,6 +45,8 @@ set(LANVID_UI_CORE_SOURCES
   src/core/lan_advertiser.cpp
   src/core/intercom_audio_io.hpp
   src/core/intercom_audio_io.cpp
+  src/core/studio_shm_audio_reader.hpp
+  src/core/studio_shm_audio_reader.cpp
   src/core/mock_backend.hpp
   src/core/mock_backend.cpp
   src/ui/theme/lanvid_theme.hpp
@@ -87,6 +89,7 @@ set_target_properties(lanvid_obs_ui PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(lanvid_obs_ui
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/audio_bus"
 )
 target_link_libraries(lanvid_obs_ui
   PUBLIC
@@ -106,13 +109,13 @@ if(APPLE)
     "-framework CoreFoundation"
   )
 elseif(WIN32)
-  target_link_libraries(lanvid_obs_ui PUBLIC ws2_32 ole32 avrt mmdevapi uuid winmm)
+  target_link_libraries(lanvid_obs_ui PUBLIC ws2_32 ole32 advapi32 avrt mmdevapi uuid winmm)
 elseif(UNIX)
   target_link_libraries(lanvid_obs_ui PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
 if(MSVC)
-  target_compile_options(lanvid_obs_ui PRIVATE /W4 /utf-8 /permissive-)
+  target_compile_options(lanvid_obs_ui PRIVATE /W4 /utf-8 /permissive- /wd4324)
 else()
   target_compile_options(lanvid_obs_ui PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
@@ -140,6 +143,8 @@ if(OBS_LANVID_BUILD_PLUGIN)
     src/plugin-main.cpp
     src/obs/lanvid_source.hpp
     src/obs/lanvid_source.cpp
+    src/obs/lanvid_studio_audio_source.hpp
+    src/obs/lanvid_studio_audio_source.cpp
     src/obs/lanvid_ullc_source.hpp
     src/obs/lanvid_ullc_source.cpp
     src/obs/lanvid_output.hpp
@@ -173,7 +178,7 @@ if(OBS_LANVID_BUILD_PLUGIN)
   endif()
 
   if(MSVC)
-    target_compile_options(obs-lanvid PRIVATE /W4 /utf-8 /permissive-)
+    target_compile_options(obs-lanvid PRIVATE /W4 /utf-8 /permissive- /wd4324)
   else()
     target_compile_options(obs-lanvid PRIVATE -Wall -Wextra -Wno-unused-parameter)
   endif()
@@ -271,15 +276,24 @@ if(OBS_LANVID_BUILD_PREVIEW)
   endif()
 endif()
 
-# ---- End-to-End UDP Loopback Test (TX -> Multi-Cam RX + Stereo Audio + Tally + ConfigSync + ISO) ----
-if(OBS_LANVID_BUILD_TESTS AND OBS_LANVID_ENABLE_SDK AND OBS_LANVID_SDK_FOUND)
+# ---- End-to-End UDP Loopback & Studio SHM Audio Bus Tests ----
+if(OBS_LANVID_BUILD_TESTS)
   enable_testing()
-  add_executable(test_obs_lanvid_loopback tests/test_obs_lanvid_loopback.cpp)
-  target_link_libraries(test_obs_lanvid_loopback PRIVATE lanvid_obs_ui)
-  if(APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.deps/qt6/lib")
-    set_target_properties(test_obs_lanvid_loopback PROPERTIES
-      BUILD_RPATH "${CMAKE_CURRENT_SOURCE_DIR}/.deps/qt6/lib"
-    )
+  add_executable(test_obs_shm_audio_bus tests/test_obs_shm_audio_bus.cpp)
+  target_link_libraries(test_obs_shm_audio_bus PRIVATE lanvid_obs_ui)
+  if(MSVC)
+    target_compile_options(test_obs_shm_audio_bus PRIVATE /W4 /utf-8 /permissive- /arch:AVX2 /wd4324)
   endif()
-  add_test(NAME test_obs_lanvid_loopback COMMAND test_obs_lanvid_loopback)
+  add_test(NAME test_obs_shm_audio_bus COMMAND test_obs_shm_audio_bus)
+
+  if(OBS_LANVID_ENABLE_SDK AND OBS_LANVID_SDK_FOUND)
+    add_executable(test_obs_lanvid_loopback tests/test_obs_lanvid_loopback.cpp)
+    target_link_libraries(test_obs_lanvid_loopback PRIVATE lanvid_obs_ui)
+    if(APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.deps/qt6/lib")
+      set_target_properties(test_obs_lanvid_loopback PROPERTIES
+        BUILD_RPATH "${CMAKE_CURRENT_SOURCE_DIR}/.deps/qt6/lib"
+      )
+    endif()
+    add_test(NAME test_obs_lanvid_loopback COMMAND test_obs_lanvid_loopback)
+  endif()
 endif()
