@@ -36,6 +36,7 @@
 namespace daw::av {
 
 constexpr uint64_t kChronoAvMagic      = 0x434841565F444157ULL; /* "CHAV_DAW" */
+constexpr uint32_t kChronoAvAfvMagic   = 0x31564641u;           /* "AFV1" */
 constexpr uint32_t kChronoAvVersion    = 1u;
 constexpr uint32_t kChronoAvChannels   = 20u;    /* PGM L/R (2) + Clean L/R (2) + 8 Stereo Stems (16) */
 constexpr uint32_t kChronoAvRingFrames = 32768u; /* power-of-two (~682.7 ms @ 48 kHz) */
@@ -101,6 +102,14 @@ struct alignas(64) ChronoAvShmBlock {
     std::atomic<int64_t>  video_heartbeat_ns;
     std::atomic<uint32_t> video_stream_id;
 
+    /* v4.6 AFV1 (Audio Follows Video) Tally cache line (written by OBS / LanVid Studio) */
+    alignas(64) std::atomic<uint32_t> afv_magic;
+    std::atomic<uint32_t> afv_active_scene_id;
+    std::atomic<uint64_t> afv_pgm_tally_mask;
+    std::atomic<uint64_t> afv_pvw_tally_mask;
+    std::atomic<uint64_t> afv_tally_seq;
+    std::atomic<int64_t>  afv_heartbeat_ns;
+
     /* Interleaved float32 ring: pcm[frame & (kChronoAvRingFrames - 1)][kChronoAvChannels] */
     alignas(64) float pcm[kChronoAvRingFrames][kChronoAvChannels];
 };
@@ -141,6 +150,51 @@ inline bool chrono_av_read_telem(const ChronoAvShmBlock *b, ChronoAvTelemetry &o
         const uint64_t s1 = b->telem_seq.load(std::memory_order_acquire);
         if (s0 == s1) {
             out = snap;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void chrono_av_publish_afv_tally(ChronoAvShmBlock *b,
+                                        uint64_t pgm_mask,
+                                        uint64_t pvw_mask,
+                                        uint32_t active_scene_id,
+                                        int64_t heartbeat_ns) {
+    if (b == nullptr) return;
+    const uint64_t s0 = b->afv_tally_seq.load(std::memory_order_relaxed);
+    b->afv_tally_seq.store((s0 & ~1ull) + 1ull, std::memory_order_release);
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+    b->afv_pgm_tally_mask.store(pgm_mask, std::memory_order_relaxed);
+    b->afv_pvw_tally_mask.store(pvw_mask, std::memory_order_relaxed);
+    b->afv_active_scene_id.store(active_scene_id, std::memory_order_relaxed);
+    b->afv_heartbeat_ns.store(heartbeat_ns, std::memory_order_relaxed);
+    b->afv_magic.store(kChronoAvAfvMagic, std::memory_order_relaxed);
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+    b->afv_tally_seq.store((s0 & ~1ull) + 2ull, std::memory_order_release);
+}
+
+inline bool chrono_av_read_afv_tally(const ChronoAvShmBlock *b,
+                                     uint64_t &pgm_mask_out,
+                                     uint64_t &pvw_mask_out,
+                                     uint32_t &scene_id_out,
+                                     int64_t  &heartbeat_ns_out) {
+    if (b == nullptr) return false;
+    if (b->afv_magic.load(std::memory_order_acquire) != kChronoAvAfvMagic) return false;
+    for (int tries = 0; tries < 8; ++tries) {
+        const uint64_t s0 = b->afv_tally_seq.load(std::memory_order_acquire);
+        if ((s0 & 1ull) != 0ull) continue;
+        const uint64_t pm = b->afv_pgm_tally_mask.load(std::memory_order_relaxed);
+        const uint64_t vm = b->afv_pvw_tally_mask.load(std::memory_order_relaxed);
+        const uint32_t sc = b->afv_active_scene_id.load(std::memory_order_relaxed);
+        const int64_t  hb = b->afv_heartbeat_ns.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t s1 = b->afv_tally_seq.load(std::memory_order_acquire);
+        if (s0 == s1) {
+            pgm_mask_out = pm;
+            pvw_mask_out = vm;
+            scene_id_out = sc;
+            heartbeat_ns_out = hb;
             return true;
         }
     }

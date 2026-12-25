@@ -7,10 +7,12 @@
 #include <QMetaObject>
 #include <QPointer>
 #include <QTimer>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <set>
 
+#include "audio_bus/daw_av_shm.h"
 #include "core/lanvid_backend.hpp"
 #include "obs/lanvid_source.hpp"
 #include "obs/lanvid_ullc_source.hpp"
@@ -23,6 +25,38 @@ std::function<void(bool)> g_on_theme;
 std::function<void()> g_on_preview_changed;
 std::function<void()> g_on_exit;
 QPointer<QTimer> g_tally_sync_timer;
+daw::av::ChronoAvShmMapping g_afv_shm;
+
+uint32_t hash_scene_name(const char* name) {
+    if (!name || !name[0]) return 0u;
+    uint32_t h = 2166136261u;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(name); *p; ++p) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+void publish_afv_tally_to_chrono_av(const std::set<int>& pgm_slots,
+                                    const std::set<int>& pvw_slots,
+                                    uint32_t active_scene_id) {
+    if (!g_afv_shm.is_open()) {
+        (void)g_afv_shm.open_slot(daw::av::kChronoAvDefaultSlot, false);
+    }
+    if (!g_afv_shm.is_open() || g_afv_shm.block() == nullptr) return;
+    uint64_t pgm_mask = 0u;
+    uint64_t pvw_mask = 0u;
+    for (int s : pgm_slots) {
+        if (s >= 0 && s < 64) pgm_mask |= (1ull << static_cast<uint32_t>(s));
+    }
+    for (int s : pvw_slots) {
+        if (s >= 0 && s < 64) pvw_mask |= (1ull << static_cast<uint32_t>(s));
+    }
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    daw::av::chrono_av_publish_afv_tally(g_afv_shm.block(), pgm_mask, pvw_mask, active_scene_id, now_ns);
+}
 
 struct CollectContext {
     std::set<int>* out_slots = nullptr;
@@ -106,7 +140,9 @@ void sync_obs_tally_now(bool only_if_changed = false) {
     std::set<obs_source_t*> pgm_ullc;
     std::set<obs_source_t*> pvw_ullc;
 
+    uint32_t active_scene_id = 0u;
     if (obs_source_t* pgm = obs_frontend_get_current_scene()) {
+        active_scene_id = hash_scene_name(obs_source_get_name(pgm));
         collect_lanvid_slots_in_scene(pgm, pgm_slots, pgm_ullc, first_streaming_slot);
         obs_source_release(pgm);
     }
@@ -116,6 +152,9 @@ void sync_obs_tally_now(bool only_if_changed = false) {
             obs_source_release(pvw);
         }
     }
+
+    // BroadcastDAW v4.6 AFV1 (Audio Follows Video) lock-free SHM tally update
+    publish_afv_tally_to_chrono_av(pgm_slots, pvw_slots, active_scene_id);
 
     // Always synchronize ULLC zero-copy D3D11 sources directly with Local\LanVidTdmaTable + QoS2 CS6 C(t),
     // independent of the legacy :5008 Intercom server.
@@ -243,6 +282,7 @@ void shutdown_frontend_bridge() {
     g_on_theme = nullptr;
     g_on_preview_changed = nullptr;
     g_on_exit = nullptr;
+    g_afv_shm.close();
 }
 
 bool add_multicam_slot_to_current_obs_scene(uint32_t slot_index, const std::string& source_name) {
