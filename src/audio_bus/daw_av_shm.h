@@ -205,7 +205,7 @@ public:
         if (create && (!existed || block_->magic != kChronoAvMagic)) chrono_av_format(block_);
         created_ = create && !existed;
 #else
-        std::strncpy(posix_name_, nm, sizeof(posix_name_) - 1u);
+        std::snprintf(posix_name_, sizeof(posix_name_), "%s", nm);
         bool made = false;
         int fd = -1;
         if (create) {
