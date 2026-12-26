@@ -204,7 +204,9 @@ private:
     float    width_  = 860.0f;
     float    height_ = 540.0f;
     std::vector<ObsCfxUiControl> controls_;
+#ifdef _WIN32
     void    *native_hwnd_ = nullptr;
+#endif
 };
 
 } /* namespace obs_lanvid::cfx */
