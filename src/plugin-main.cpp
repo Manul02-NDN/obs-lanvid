@@ -20,6 +20,7 @@
 #ifdef OBS_LANVID_HAS_SDK
 #include "core/sdk_backend.hpp"
 #endif
+#include "cfx_obs/obs_cfx_filter.hpp"
 #include "obs/lanvid_filter.hpp"
 #include "obs/lanvid_output.hpp"
 #include "obs/lanvid_source.hpp"
@@ -166,6 +167,7 @@ MODULE_EXPORT bool obs_module_load(void) {
     obs_lanvid::obs_integration::register_lanvid_studio_audio_source();
     obs_lanvid::obs_integration::register_lanvid_ullc_source();
     obs_lanvid::obs_integration::register_lanvid_filter();
+    obs_lanvid::obs_integration::register_obs_cfx_filter();
 
     // Tools menu item -> LanVid Control Center
     obs_frontend_add_tools_menu_item(obs_module_text("LanVid.ToolsMenu"), on_tools_menu_clicked, nullptr);

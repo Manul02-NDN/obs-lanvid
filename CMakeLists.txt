@@ -131,6 +131,19 @@ if(EXISTS "${ULLC_CODEC_DIR}/libullc/include/ullc/color_match_solver.hpp")
   message(STATUS "obs-lanvid: enabled Studio Auto Camera Match coordinator & perceptual Oklab grader")
 endif()
 
+# ---- Sovereign MIT ChronoFX (.cfx) Native Host Library (zero Qt dependency, rt_alloc == 0) ----
+add_library(obs_cfx_host_lib STATIC
+  src/cfx_obs/obs_cfx_host.hpp
+  src/cfx_obs/obs_cfx_host.cpp
+)
+set_target_properties(obs_cfx_host_lib PROPERTIES POSITION_INDEPENDENT_CODE ON AUTOMOC OFF)
+target_include_directories(obs_cfx_host_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+  target_compile_options(obs_cfx_host_lib PRIVATE /W4 /WX /utf-8 /permissive- /arch:AVX2 /wd4324)
+else()
+  target_compile_options(obs_cfx_host_lib PRIVATE -Wall -Wextra -Werror)
+endif()
+
 # ---- OBS Studio Plugin Module ----
 if(OBS_LANVID_BUILD_PLUGIN)
   if(NOT TARGET OBS::libobs OR NOT TARGET OBS::obs-frontend-api)
@@ -151,6 +164,8 @@ if(OBS_LANVID_BUILD_PLUGIN)
     src/obs/lanvid_output.cpp
     src/obs/lanvid_filter.hpp
     src/obs/lanvid_filter.cpp
+    src/cfx_obs/obs_cfx_filter.hpp
+    src/cfx_obs/obs_cfx_filter.cpp
     src/obs/obs_tally_bridge.hpp
     src/obs/obs_tally_bridge.cpp
   )
@@ -159,6 +174,7 @@ if(OBS_LANVID_BUILD_PLUGIN)
   target_link_libraries(obs-lanvid
     PRIVATE
       lanvid_obs_ui
+      obs_cfx_host_lib
       OBS::libobs
       OBS::obs-frontend-api
   )
@@ -285,6 +301,16 @@ if(OBS_LANVID_BUILD_TESTS)
     target_compile_options(test_obs_shm_audio_bus PRIVATE /W4 /utf-8 /permissive- /arch:AVX2 /wd4324)
   endif()
   add_test(NAME test_obs_shm_audio_bus COMMAND test_obs_shm_audio_bus)
+
+  add_executable(test_obs_cfx_filter_host tests/test_obs_cfx_filter_host.cpp)
+  set_target_properties(test_obs_cfx_filter_host PROPERTIES AUTOMOC OFF)
+  target_link_libraries(test_obs_cfx_filter_host PRIVATE obs_cfx_host_lib)
+  if(MSVC)
+    target_compile_options(test_obs_cfx_filter_host PRIVATE /W4 /WX /utf-8 /permissive- /arch:AVX2 /wd4324)
+  else()
+    target_compile_options(test_obs_cfx_filter_host PRIVATE -Wall -Wextra -Werror)
+  endif()
+  add_test(NAME test_obs_cfx_filter_host COMMAND test_obs_cfx_filter_host)
 
   if(OBS_LANVID_ENABLE_SDK AND OBS_LANVID_SDK_FOUND)
     add_executable(test_obs_lanvid_loopback tests/test_obs_lanvid_loopback.cpp)
