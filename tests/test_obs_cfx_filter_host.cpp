@@ -11,8 +11,13 @@
  *   8. Strictly rt_alloc == 0 inside process_obs_audio_rt()
  * Copyright (c) 2026 LanVid / ChronoOS Contributors. Licensed under the MIT License.
  */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
+
 #include "cfx_obs/obs_cfx_host.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -21,6 +26,18 @@
 #include <new>
 #include <vector>
 
+#ifdef _WIN32
+#include <malloc.h>
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define OBS_CFX_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define OBS_CFX_NOINLINE __declspec(noinline)
+#else
+#define OBS_CFX_NOINLINE
+#endif
+
 namespace {
 
 std::atomic<bool>     g_track_alloc{false};
@@ -28,7 +45,7 @@ std::atomic<uint64_t> g_rt_allocs{0u};
 
 } /* namespace */
 
-void *operator new(std::size_t sz) {
+OBS_CFX_NOINLINE void *operator new(std::size_t sz) {
     if (g_track_alloc.load(std::memory_order_relaxed)) {
         g_rt_allocs.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -36,8 +53,39 @@ void *operator new(std::size_t sz) {
     if (!p) throw std::bad_alloc();
     return p;
 }
-void operator delete(void *p) noexcept { std::free(p); }
-void operator delete(void *p, std::size_t) noexcept { std::free(p); }
+OBS_CFX_NOINLINE void operator delete(void *p) noexcept { std::free(p); }
+OBS_CFX_NOINLINE void operator delete(void *p, std::size_t) noexcept { std::free(p); }
+
+OBS_CFX_NOINLINE void *operator new(std::size_t sz, std::align_val_t al) {
+    if (g_track_alloc.load(std::memory_order_relaxed)) {
+        g_rt_allocs.fetch_add(1u, std::memory_order_relaxed);
+    }
+    const std::size_t align = std::max<std::size_t>(static_cast<std::size_t>(al), sizeof(void *));
+    const std::size_t alloc_sz = (sz ? sz : 1u);
+#ifdef _WIN32
+    void *p = _aligned_malloc(alloc_sz, align);
+    if (!p) throw std::bad_alloc();
+    return p;
+#else
+    void *p = nullptr;
+    if (posix_memalign(&p, align, alloc_sz) != 0 || !p) throw std::bad_alloc();
+    return p;
+#endif
+}
+OBS_CFX_NOINLINE void operator delete(void *p, std::align_val_t) noexcept {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+OBS_CFX_NOINLINE void operator delete(void *p, std::size_t, std::align_val_t) noexcept {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
 
 int main() {
     int failures = 0;
@@ -83,7 +131,7 @@ int main() {
             const uint32_t n = chunk_sizes[m];
             const float freq = 300.0f + 110.0f * static_cast<float>(m);
             for (uint32_t i = 0u; i < n; ++i) {
-                const float s = 0.25f * std::sin(2.0f * 3.14159265f * freq * static_cast<float>(iter * 1024 + i) / static_cast<float>(kSr));
+                const float s = 0.25f * std::sin(2.0f * 3.14159265f * freq * static_cast<float>(static_cast<uint32_t>(iter) * 1024u + i) / static_cast<float>(kSr));
                 buf_l[m][i] = s;
                 buf_r[m][i] = s;
             }

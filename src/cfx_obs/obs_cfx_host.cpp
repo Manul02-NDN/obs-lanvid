@@ -72,6 +72,23 @@ bool extract_json_number(const std::string &json, const std::string &key, double
     return endp != p;
 }
 
+std::string safe_getenv(const char *name) {
+    if (!name || name[0] == '\0') return {};
+#if defined(_MSC_VER)
+    char *buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) == 0 && buf) {
+        std::string val(buf);
+        std::free(buf);
+        return val;
+    }
+    return {};
+#else
+    const char *v = std::getenv(name);
+    return v ? std::string(v) : std::string{};
+#endif
+}
+
 } /* namespace */
 
 /* ============================================================================
@@ -100,13 +117,28 @@ std::vector<std::string> ObsCfxSharedContext::discover_capsules(const std::strin
     std::vector<std::string> found;
     std::vector<std::filesystem::path> dirs;
     if (!custom_dir.empty()) dirs.emplace_back(custom_dir);
-#ifdef _WIN32
-    dirs.emplace_back("C:/Program Files/LanVid Suite/BroadcastDAW/PlugIns_CFX");
-    dirs.emplace_back("C:/dev/LanVid/Apps/BroadcastDAW/PlugIns_CFX");
-    dirs.emplace_back("C:/dev/LanVid/BroadcastDAW/build-v530/PlugIns_CFX");
-#else
-    dirs.emplace_back("/usr/local/lib/chronofx/PlugIns_CFX");
+    if (const std::string env_cfx = safe_getenv("CHRONOFX_PATH"); !env_cfx.empty()) {
+        dirs.emplace_back(env_cfx);
+    }
+    if (const std::string env_dir = safe_getenv("CFX_PLUGINS_DIR"); !env_dir.empty()) {
+        dirs.emplace_back(env_dir);
+    }
+#if defined(_WIN32)
+    if (const std::string cpf = safe_getenv("COMMONPROGRAMFILES"); !cpf.empty()) {
+        dirs.push_back(std::filesystem::path(cpf) / "ChronoFX" / "PlugIns_CFX");
+    }
+    if (const std::string pf = safe_getenv("PROGRAMFILES"); !pf.empty()) {
+        dirs.push_back(std::filesystem::path(pf) / "LanVid Suite" / "BroadcastDAW" / "PlugIns_CFX");
+        dirs.push_back(std::filesystem::path(pf) / "LanVid" / "BroadcastDAW" / "PlugIns_CFX");
+    }
+#elif defined(__APPLE__)
+    dirs.emplace_back("/Library/Audio/Plug-Ins/ChronoFX");
+    dirs.emplace_back("/Applications/BroadcastDAW.app/Contents/Resources/PlugIns_CFX");
     dirs.emplace_back("/Library/Application Support/LanVidSuite/PlugIns_CFX");
+#else
+    dirs.emplace_back("/usr/local/share/BroadcastDAW/PlugIns_CFX");
+    dirs.emplace_back("/usr/share/BroadcastDAW/PlugIns_CFX");
+    dirs.emplace_back("/usr/local/lib/chronofx/PlugIns_CFX");
 #endif
     std::error_code ec;
     for (const auto &d : dirs) {
