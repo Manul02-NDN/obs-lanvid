@@ -13,6 +13,8 @@
 #include <thread>
 #include <vector>
 
+#include "common/lv_chronosync_shm.h"
+#include "common/lv_diag_flight_recorder.h"
 #include "core/studio_shm_audio_reader.hpp"
 
 namespace obs_lanvid::obs_integration {
@@ -165,6 +167,9 @@ void* studio_audio_create(obs_data_t* s, obs_source_t* source) {
 
         uint64_t audio_ts_ns = 0u;
         uint64_t last_fb_ns = 0u;
+        uint64_t last_reported_horizon_ns = 0u;
+        LvChronoSyncHandle csync_shm{};
+        (void)lv_chronosync_open(&csync_shm, 0);
 
         while (!d->stop.load(std::memory_order_acquire)) {
             StudioAudioBusMode mode;
@@ -186,13 +191,34 @@ void* studio_audio_create(obs_data_t* s, obs_source_t* source) {
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
 
+            if (!csync_shm.view) {
+                (void)lv_chronosync_open(&csync_shm, 0);
+            }
+            uint64_t measured_horizon_ns = 0u;
+            if (csync_shm.view) {
+                LvChronoSyncShm snap{};
+                if (lv_chronosync_read_snapshot(csync_shm.view, &snap)) {
+                    measured_horizon_ns = lv_chronosync_effective_horizon_ns(
+                        &snap, static_cast<uint64_t>(std::max<int64_t>(0, steady_ns)));
+                }
+            }
+
             if (pub_lip && (mode == StudioAudioBusMode::Auto || mode == StudioAudioBusMode::BroadcastDawAv) &&
                 (obs_ns - last_fb_ns) >= 50'000'000ULL) {
+                const int64_t feedback_lat_ns = (measured_horizon_ns > 0u)
+                                                    ? static_cast<int64_t>(measured_horizon_ns)
+                                                    : static_cast<int64_t>(vid_lat_ms) * 1'000'000LL;
                 d->reader.publish_video_latency_feedback(
-                    static_cast<int64_t>(vid_lat_ms) * 1'000'000LL,
+                    feedback_lat_ns,
                     static_cast<int64_t>(obs_ns),
                     1u,
                     steady_ns);
+                if (measured_horizon_ns != last_reported_horizon_ns) {
+                    last_reported_horizon_ns = measured_horizon_ns;
+                    lv_diag_record(0u, LV_DIAG_DOM_CHRONOSYNC, LV_DIAG_EVT_SYNC_HORIZON,
+                                   feedback_lat_ns, static_cast<int64_t>(sync_ms));
+                    lv_diag_counter_add(LV_DIAG_CTR_SYNC_HORIZON_UPDATES, 1ULL);
+                }
                 last_fb_ns = obs_ns;
             }
 
@@ -205,9 +231,18 @@ void* studio_audio_create(obs_data_t* s, obs_source_t* source) {
                 const auto st = d->reader.status();
                 const uint32_t sr = st.sample_rate > 0u ? st.sample_rate : 48000u;
                 const uint64_t cur_obs_ns = os_gettime_ns();
-                const int64_t drift = (audio_ts_ns == 0u) ? 0LL : (static_cast<int64_t>(cur_obs_ns) - static_cast<int64_t>(audio_ts_ns));
+                // Align OBS audio timestamp to BroadcastDAW ChronoAvTelemetry::audio_pts_ns when available.
+                uint64_t target_obs_ns = cur_obs_ns;
+                if (st.anchor_pts_ns > 0 && steady_ns > 0) {
+                    const int64_t age_ns = steady_ns - st.anchor_pts_ns;
+                    if (age_ns >= -50'000'000LL && age_ns <= 250'000'000LL) {
+                        const int64_t aligned = static_cast<int64_t>(cur_obs_ns) - age_ns;
+                        if (aligned > 0) target_obs_ns = static_cast<uint64_t>(aligned);
+                    }
+                }
+                const int64_t drift = (audio_ts_ns == 0u) ? 0LL : (static_cast<int64_t>(target_obs_ns) - static_cast<int64_t>(audio_ts_ns));
                 if (audio_ts_ns == 0u || drift > 80'000'000LL || drift < -80'000'000LL) {
-                    audio_ts_ns = cur_obs_ns;
+                    audio_ts_ns = target_obs_ns;
                 }
 
                 const int64_t off_ns = static_cast<int64_t>(sync_ms) * 1'000'000LL;
@@ -231,6 +266,7 @@ void* studio_audio_create(obs_data_t* s, obs_source_t* source) {
 
             std::this_thread::sleep_for(std::chrono::milliseconds(got_any ? 3 : 10));
         }
+        lv_chronosync_close(&csync_shm);
     });
     return d;
 }

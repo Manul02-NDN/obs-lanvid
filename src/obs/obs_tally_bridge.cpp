@@ -13,6 +13,8 @@
 #include <set>
 
 #include "audio_bus/daw_av_shm.h"
+#include "common/lv_diag_flight_recorder.h"
+#include "common/lv_tally_arb_shm.h"
 #include "core/lanvid_backend.hpp"
 #include "obs/lanvid_source.hpp"
 #include "obs/lanvid_ullc_source.hpp"
@@ -26,6 +28,8 @@ std::function<void()> g_on_preview_changed;
 std::function<void()> g_on_exit;
 QPointer<QTimer> g_tally_sync_timer;
 daw::av::ChronoAvShmMapping g_afv_shm;
+LvTallyArbHandle g_tally_arb_shm{};
+uint64_t g_tally_arb_epoch = 1ull;
 
 uint32_t hash_scene_name(const char* name) {
     if (!name || !name[0]) return 0u;
@@ -89,6 +93,18 @@ bool collect_scene_item_cb(obs_scene_t*, obs_sceneitem_t* item, void* param) {
     const char* id = obs_source_get_id(src);
     if (id && std::strcmp(id, "lanvid_ullc_source") == 0) {
         if (ctx->out_ullc_sources) ctx->out_ullc_sources->insert(src);
+        if (ctx->out_slots) {
+            obs_data_t* st = obs_source_get_settings(src);
+            if (st) {
+                const int sid = int(obs_data_get_int(st, "stream_id"));
+                if (sid > 0 && sid <= 64) {
+                    ctx->out_slots->insert(sid - 1);
+                } else {
+                    ctx->out_slots->insert(ctx->auto_slot_index);
+                }
+                obs_data_release(st);
+            }
+        }
         return true;
     }
     if (id && std::strcmp(id, "lanvid_source") == 0) {
@@ -153,8 +169,31 @@ void sync_obs_tally_now(bool only_if_changed = false) {
         }
     }
 
-    // BroadcastDAW v4.6 AFV1 (Audio Follows Video) lock-free SHM tally update
+    // BroadcastDAW v4.6 AFV1 (Audio Follows Video) lock-free SHM tally update (includes ULLC + Multi-Cam)
     publish_afv_tally_to_chrono_av(pgm_slots, pvw_slots, active_scene_id);
+
+    // Publish OBS authoritative Program/Preview state into LanVidTallyArb_v1 (LV_TALLY_CTRL_OBS)
+    if (!g_tally_arb_shm.view) {
+        (void)lv_tally_arb_open(&g_tally_arb_shm, 1);
+    }
+    if (g_tally_arb_shm.view) {
+        uint8_t arb_tallies[LV_TALLY_MAX_STREAMS]{};
+        for (int s : pvw_slots) {
+            if (s >= 0 && s < int(LV_TALLY_MAX_STREAMS)) arb_tallies[s] = uint8_t(LV_TALLY_PREVIEW);
+        }
+        for (int s : pgm_slots) {
+            if (s >= 0 && s < int(LV_TALLY_MAX_STREAMS)) arb_tallies[s] = uint8_t(LV_TALLY_PROGRAM);
+        }
+        const uint64_t now_ns = lv_diag_mono_ns();
+        lv_tally_arb_write_controller(g_tally_arb_shm.view, LV_TALLY_CTRL_OBS, g_tally_arb_epoch++,
+                                      now_ns, static_cast<uint32_t>(lv_diag_get_pid()), arb_tallies);
+        if (!only_if_changed) {
+            lv_diag_record(active_scene_id, LV_DIAG_DOM_TALLY, LV_DIAG_EVT_TALLY_CHANGE,
+                           static_cast<int64_t>(pgm_slots.size()),
+                           static_cast<int64_t>(pvw_slots.size()));
+            lv_diag_counter_add(LV_DIAG_CTR_TALLY_CHANGES, 1ULL);
+        }
+    }
 
     // Always synchronize ULLC zero-copy D3D11 sources directly with Local\LanVidTdmaTable + QoS2 CS6 C(t),
     // independent of the legacy :5008 Intercom server.
@@ -256,14 +295,14 @@ void init_frontend_bridge(std::function<void(bool dark)> on_theme_changed,
     g_on_exit = std::move(on_exit);
     obs_frontend_add_event_callback(on_frontend_event, nullptr);
 
-    // Lightweight 500 ms reconciliation timer on OBS UI thread:
+    // Lightweight 200 ms reconciliation timer on OBS UI thread (7.5x safety margin inside 1500 ms LV_TALLY_STALE_TIMEOUT_NS):
     // automatically sends PGM/PVW Tally when a camera connects AFTER OBS is already on a scene,
     // or when the user toggles a source's visibility eye icon or slot assignment!
     if (auto* main_win = static_cast<QMainWindow*>(obs_frontend_get_main_window())) {
         QMetaObject::invokeMethod(main_win, [main_win]() {
             if (!g_tally_sync_timer) {
                 g_tally_sync_timer = new QTimer(main_win);
-                g_tally_sync_timer->setInterval(500);
+                g_tally_sync_timer->setInterval(200);
                 QObject::connect(g_tally_sync_timer, &QTimer::timeout, []() { sync_obs_tally_now(true); });
                 g_tally_sync_timer->start();
             }
@@ -283,6 +322,7 @@ void shutdown_frontend_bridge() {
     g_on_preview_changed = nullptr;
     g_on_exit = nullptr;
     g_afv_shm.close();
+    lv_tally_arb_close(&g_tally_arb_shm);
 }
 
 bool add_multicam_slot_to_current_obs_scene(uint32_t slot_index, const std::string& source_name) {

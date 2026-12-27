@@ -16,6 +16,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -158,6 +159,7 @@ struct LanVidSourceData {
     std::atomic<uint32_t> ullc_canvas_h{1080};
     int mic_sync_ms = 45;
     uint64_t ullc_cfg_rev = 1;
+    std::atomic<uint64_t> direct_audio_ts_ns{0};
 
     // Remote Camera Control state (sent on explicit user modification or Reset button)
     bool cam_ctrl_initialized = false;
@@ -383,14 +385,23 @@ void direct_audio_cb(const LV_AudioChunkView* audio, void* user_data) {
     auto* d = static_cast<LanVidSourceData*>(user_data);
     if (!d || !d->source || !d->audio_enable_atomic.load(std::memory_order_relaxed) ||
         !audio || !audio->data || audio->num_frames <= 0) return;
+    const uint32_t sr = uint32_t(audio->sample_rate > 0 ? audio->sample_rate : 48000);
+    const uint64_t cur_ns = obs_now_ns();
+    uint64_t ts_ns = d->direct_audio_ts_ns.load(std::memory_order_relaxed);
+    const int64_t drift_ns = (ts_ns == 0u) ? 0LL : (int64_t(cur_ns) - int64_t(ts_ns));
+    if (ts_ns == 0u || drift_ns > 80'000'000LL || drift_ns < -80'000'000LL) {
+        ts_ns = cur_ns;
+    }
     obs_source_audio a{};
     a.data[0] = static_cast<const uint8_t*>(audio->data);
     a.frames = uint32_t(audio->num_frames);
-    a.samples_per_sec = uint32_t(audio->sample_rate > 0 ? audio->sample_rate : 48000);
+    a.samples_per_sec = sr;
     a.speakers = (audio->channels == 1) ? SPEAKERS_MONO : SPEAKERS_STEREO;
     a.format = (audio->audio_format == LV_AUDIO_FORMAT_F32) ? AUDIO_FORMAT_FLOAT : AUDIO_FORMAT_16BIT;
-    a.timestamp = obs_now_ns();
+    a.timestamp = ts_ns;
     obs_source_output_audio(d->source, &a);
+    const uint64_t next_ts = ts_ns + (uint64_t(audio->num_frames) * 1'000'000'000ULL) / uint64_t(sr);
+    d->direct_audio_ts_ns.store(next_ts, std::memory_order_relaxed);
 }
 
 void stop_direct_rx(LanVidSourceData* d) {
@@ -2458,6 +2469,9 @@ void register_lanvid_source() {
 void sync_lanvid_unified_sources_tally(const std::set<obs_source_t*>& pgm_sources,
                                        const std::set<obs_source_t*>& pvw_sources) {
     std::lock_guard<std::mutex> lk(g_unified_instances_mu);
+    // OR-aggregate is_pgm across all duplicate obs-lanvid source instances sharing a stream_id
+    // before notifying StudioColorMatchBridge so a hidden/preview duplicate never clobbers ON AIR!
+    std::unordered_map<uint16_t, bool> sid_pgm;
     for (LanVidSourceData* d : g_unified_instances) {
         if (!d || !d->source) continue;
         bool auto_t = true;
@@ -2482,12 +2496,15 @@ void sync_lanvid_unified_sources_tally(const std::set<obs_source_t*>& pgm_source
             d->ullc_engine.set_obs_tally_state(next_tally);
         }
         if (const uint16_t sid = d->active_stream_id.load(std::memory_order_relaxed); sid != 0u) {
-            global_color_match_bridge().update_stream_pgm(sid, is_pgm);
+            sid_pgm[sid] = sid_pgm[sid] || is_pgm;
         }
 #endif
         if (const uint16_t lsid = d->active_cpu_lvsp_sid.load(std::memory_order_relaxed); lsid != 0u) {
-            global_color_match_bridge().update_stream_pgm(lsid, is_pgm);
+            sid_pgm[lsid] = sid_pgm[lsid] || is_pgm;
         }
+    }
+    for (const auto& kv : sid_pgm) {
+        global_color_match_bridge().update_stream_pgm(kv.first, kv.second);
     }
 }
 

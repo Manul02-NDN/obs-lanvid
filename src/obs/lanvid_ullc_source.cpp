@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -376,6 +377,7 @@ void register_lanvid_ullc_source() {
 void sync_ullc_sources_tally(const std::set<obs_source_t*>& pgm_sources,
                              const std::set<obs_source_t*>& pvw_sources) {
     std::lock_guard<std::mutex> lk(g_instances_mu);
+    std::map<uint16_t, bool> sid_pgm;
     for (UllcObsSourceData* d : g_instances) {
         if (!d || !d->source) continue;
         bool auto_t = true;
@@ -394,8 +396,13 @@ void sync_ullc_sources_tally(const std::set<obs_source_t*>& pgm_sources,
         const uint8_t prev = d->tally_state.exchange(next_tally, std::memory_order_acq_rel);
         if (prev != next_tally) {
             d->engine.set_obs_tally_state(next_tally);
-            global_color_match_bridge().update_stream_pgm(d->stream_id, next_tally >= 2u);
         }
+        if (d->stream_id != 0u) {
+            sid_pgm[d->stream_id] = sid_pgm[d->stream_id] || (next_tally >= 2u);
+        }
+    }
+    for (const auto& kv : sid_pgm) {
+        global_color_match_bridge().update_stream_pgm(kv.first, kv.second);
     }
 }
 
