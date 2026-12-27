@@ -41,6 +41,7 @@
 #include <ullc/d3d11_receiver.hpp>
 #endif
 
+#include "common/lv_chronosync_shm.h"
 #include "core/color_match_bridge.hpp"
 #include "core/lanvid_backend.hpp"
 #include "core/studio_shm_audio_reader.hpp"
@@ -252,6 +253,7 @@ struct LanVidSourceData {
     gs_texture_t* current_kmt_tex = nullptr;
     uint64_t ullc_last_seq = 0;
     std::atomic<uint64_t> last_cam_tx_frames{0};
+    LvChronoSyncHandle csync_shm{};
 #endif
 
 #ifdef OBS_LANVID_HAS_SDK
@@ -2091,6 +2093,7 @@ void src_destroy(void* data) {
 #endif
 #if defined(_WIN32) && defined(OBS_LANVID_HAS_ULLC_D3D11)
     d->ullc_engine.stop();
+    lv_chronosync_close(&d->csync_shm);
 #endif
     obs_enter_graphics();
     destroy_cpu_dyn_tex_gs(d);
@@ -2174,9 +2177,38 @@ void src_video_render(void* data, gs_effect_t* effect) {
 #if defined(_WIN32) && defined(OBS_LANVID_HAS_ULLC_D3D11)
     if (d->using_ullc_path.load(std::memory_order_acquire)) {
         ullc::UllcSharedGpuSlot slot_desc{};
-        if (d->ullc_started.load(std::memory_order_acquire) &&
-            d->ullc_engine.acquire_shared_frame_delayed(
-                d->ullc_last_seq, d->sync_delay_frames.load(std::memory_order_relaxed), slot_desc) &&
+        bool acquired_slot = false;
+        if (d->ullc_started.load(std::memory_order_acquire)) {
+            const uint32_t manual_delay = d->sync_delay_frames.load(std::memory_order_relaxed);
+            uint64_t target_horizon_qpc_ns = 0ull;
+            if (manual_delay == 0u) {
+                if (!d->csync_shm.view) {
+                    (void)lv_chronosync_open(&d->csync_shm, 0);
+                }
+                if (d->csync_shm.view) {
+                    LvChronoSyncShm cs_snap{};
+                    if (lv_chronosync_read_snapshot(d->csync_shm.view, &cs_snap) &&
+                        cs_snap.sync_mode == LV_CHRONOSYNC_MODE_GENLOCK) {
+                        const uint64_t now_qpc = static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count());
+                        const uint64_t h_ns = lv_chronosync_effective_horizon_ns(&cs_snap, now_qpc);
+                        if (h_ns > 0ull && now_qpc > h_ns) {
+                            target_horizon_qpc_ns = now_qpc - h_ns;
+                        }
+                    }
+                }
+            }
+            if (target_horizon_qpc_ns > 0ull) {
+                acquired_slot = d->ullc_engine.acquire_shared_frame_for_horizon(
+                    d->ullc_last_seq, target_horizon_qpc_ns, slot_desc);
+            } else {
+                acquired_slot = d->ullc_engine.acquire_shared_frame_delayed(
+                    d->ullc_last_seq, manual_delay, slot_desc);
+            }
+        }
+        if (acquired_slot &&
             slot_desc.dxgi_shared_handle != 0 && slot_desc.width > 0 && slot_desc.height > 0) {
             const uint16_t slot_ring_gen = static_cast<uint16_t>((slot_desc.flags >> 16u) & 0xFFFFu);
             if (slot_ring_gen != 0u && slot_ring_gen != d->opened_ring_gen) {
