@@ -281,9 +281,14 @@ void ullc_src_deactivate(void* data) {
     }
 }
 
+enum gs_color_space ullc_src_get_color_space(void* /*data*/, size_t /*count*/,
+                                             const enum gs_color_space* /*preferred_spaces*/) {
+    return GS_CS_SRGB;
+}
+
 void ullc_src_video_render(void* data, gs_effect_t* effect) {
     auto* d = static_cast<UllcObsSourceData*>(data);
-    if (!d || !effect) return;
+    if (!d) return;
 
     ullc::UllcSharedGpuSlot slot_desc{};
     if (d->engine.acquire_latest_shared_frame(d->last_seq, slot_desc) &&
@@ -303,25 +308,43 @@ void ullc_src_video_render(void* data, gs_effect_t* effect) {
     gs_texture_t* tex = d->current_tex;
     if (!tex) return;
 
+    gs_effect_t* draw_effect = effect ? effect : obs_get_base_effect(OBS_EFFECT_DEFAULT);
+    if (!draw_effect) return;
+
     const uint32_t cx = d->cur_width.load(std::memory_order_relaxed);
     const uint32_t cy = d->cur_height.load(std::memory_order_relaxed);
 
+    // Honest linear sRGB pass:
+    //   - GS_BGRA has a hardware _SRGB SRV -> sample via gs_effect_set_texture_srgb + "Draw" with linear FB sRGB ON.
+    //   - GS_BGRA_UNORM (D3D11 KMT gs_texture_open_shared) has no _SRGB SRV -> decompress via "DrawSrgbDecompress"
+    //     while gs_enable_framebuffer_srgb(true) is active so OBS's linear/sRGB scene pass is bit-exact unity (0.00 LSB).
     const bool tex_has_srgb_srv = (gs_texture_get_color_format(tex) == GS_BGRA);
-    const bool prev_srgb = gs_framebuffer_srgb_enabled();
-    gs_enable_framebuffer_srgb(tex_has_srgb_srv);
+    const bool previous = gs_framebuffer_srgb_enabled();
+    const char* tech_name = "Draw";
+    if (tex_has_srgb_srv) {
+        gs_enable_framebuffer_srgb(true);
+    } else if (gs_effect_get_technique(draw_effect, "DrawSrgbDecompress") != nullptr) {
+        tech_name = "DrawSrgbDecompress";
+        gs_enable_framebuffer_srgb(true);
+    } else {
+        gs_enable_framebuffer_srgb(false);
+    }
+
     gs_blend_state_push();
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
 
-    gs_eparam_t* const image = gs_effect_get_param_by_name(effect, "image");
+    gs_eparam_t* const image = gs_effect_get_param_by_name(draw_effect, "image");
     if (tex_has_srgb_srv) {
         gs_effect_set_texture_srgb(image, tex);
     } else {
         gs_effect_set_texture(image, tex);
     }
-    gs_draw_sprite(tex, 0, cx, cy);
+    while (gs_effect_loop(draw_effect, tech_name)) {
+        gs_draw_sprite(tex, 0, cx, cy);
+    }
 
     gs_blend_state_pop();
-    gs_enable_framebuffer_srgb(prev_srgb);
+    gs_enable_framebuffer_srgb(previous);
 }
 
 bool on_refresh_ullc_status(obs_properties_t* /*props*/, obs_property_t* /*p*/, void* data) {
@@ -359,7 +382,7 @@ void register_lanvid_ullc_source() {
     obs_source_info info{};
     info.id = "lanvid_ullc_source";
     info.type = OBS_SOURCE_TYPE_INPUT;
-    info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_SRGB | OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_DEPRECATED;
+    info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_SRGB | OBS_SOURCE_DO_NOT_DUPLICATE | OBS_SOURCE_DEPRECATED;
     info.get_name = ullc_src_get_name;
     info.create = ullc_src_create;
     info.destroy = ullc_src_destroy;
@@ -371,6 +394,7 @@ void register_lanvid_ullc_source() {
     info.activate = ullc_src_activate;
     info.deactivate = ullc_src_deactivate;
     info.video_render = ullc_src_video_render;
+    info.video_get_color_space = ullc_src_get_color_space;
     obs_register_source(&info);
 }
 

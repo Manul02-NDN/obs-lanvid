@@ -7,10 +7,29 @@
 #include <QMetaObject>
 #include <QPointer>
 #include <QTimer>
+#include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <set>
+#include <string>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "audio_bus/daw_av_shm.h"
 #include "common/lv_diag_flight_recorder.h"
@@ -64,10 +83,87 @@ void publish_afv_tally_to_chrono_av(const std::set<int>& pgm_slots,
 
 struct CollectContext {
     std::set<int>* out_slots = nullptr;
+    std::set<uint32_t>* out_stream_ids = nullptr;
     std::set<obs_source_t*>* out_ullc_sources = nullptr;
     std::set<obs_scene_t*>* visited = nullptr;
     int auto_slot_index = 0;
 };
+
+// Minimal read-only ABI prefix of lvm::vcam::VCamShmLayout (`Local\LanVidVCamShm_1..9`).
+struct VCamShmHeaderPrefix {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t slot_index;
+    uint32_t bound_stream_id;
+};
+constexpr uint32_t kVCamShmMagic = 0x4D43564Cu;  // "LVCM"
+
+int parse_lanvid_vcam_slot_from_text(const char* raw) {
+    if (!raw || !raw[0]) return -1;
+    std::string lower;
+    lower.reserve(std::strlen(raw));
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(raw); *p; ++p) {
+        lower.push_back(static_cast<char>(std::tolower(*p)));
+    }
+    // Match "lanvid cam 1" .. "lanvid cam 9"
+    const size_t pos = lower.find("lanvid cam ");
+    if (pos != std::string::npos && pos + 11u < lower.size()) {
+        const char d = lower[pos + 11u];
+        if (d >= '1' && d <= '9') return int(d - '1');
+    }
+    // Match DirectShow CLSIDs {b4c8e310-7a2d-4f91-9e52-3d6a1c8f4b01} .. 09
+    const size_t clsid_pos = lower.find("b4c8e310-7a2d-4f91-9e52-3d6a1c8f4b0");
+    if (clsid_pos != std::string::npos && clsid_pos + 35u < lower.size()) {
+        const char d = lower[clsid_pos + 35u];
+        if (d >= '1' && d <= '9') return int(d - '1');
+    }
+    return -1;
+}
+
+uint32_t read_vcam_bound_stream_id(int vcam_slot_zero_based) {
+    if (vcam_slot_zero_based < 0 || vcam_slot_zero_based >= 9) return 0u;
+    const unsigned cam_num = static_cast<unsigned>(vcam_slot_zero_based + 1);
+    VCamShmHeaderPrefix hdr{};
+#if defined(_WIN32)
+    wchar_t wname[64]{};
+    std::swprintf(wname, 64, L"Local\\LanVidVCamShm_%u", cam_num);
+    HANDLE hmap = ::OpenFileMappingW(FILE_MAP_READ, FALSE, wname);
+    if (!hmap) return 0u;
+    const void* view = ::MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, sizeof(VCamShmHeaderPrefix));
+    if (view) {
+        std::memcpy(&hdr, view, sizeof(VCamShmHeaderPrefix));
+        ::UnmapViewOfFile(view);
+    }
+    ::CloseHandle(hmap);
+#else
+    char path[96]{};
+    std::snprintf(path, sizeof(path), "/tmp/LanVidVCamShm_%u.shm", cam_num);
+    const int fd = ::open(path, O_RDONLY);
+    if (fd < 0) return 0u;
+    struct stat st{};
+    if (::fstat(fd, &st) == 0 && static_cast<size_t>(st.st_size) >= sizeof(VCamShmHeaderPrefix)) {
+        const void* view = ::mmap(nullptr, sizeof(VCamShmHeaderPrefix), PROT_READ, MAP_SHARED, fd, 0);
+        if (view != MAP_FAILED) {
+            std::memcpy(&hdr, view, sizeof(VCamShmHeaderPrefix));
+            (void)::munmap(const_cast<void*>(view), sizeof(VCamShmHeaderPrefix));
+        }
+    }
+    (void)::close(fd);
+#endif
+    if (hdr.magic == kVCamShmMagic && hdr.version >= 2u) {
+        return hdr.bound_stream_id;
+    }
+    return 0u;
+}
+
+bool is_system_capture_source_id(const char* id) {
+    if (!id) return false;
+    return std::strcmp(id, "dshow_input") == 0 ||
+           std::strcmp(id, "macos-avcapture") == 0 ||
+           std::strcmp(id, "av_capture_input") == 0 ||
+           std::strcmp(id, "av_capture_input_v2") == 0 ||
+           std::strcmp(id, "v4l2_input") == 0;
+}
 
 void collect_lanvid_slots_in_scene_impl(obs_scene_t* scene, CollectContext& ctx);
 
@@ -121,6 +217,23 @@ bool collect_scene_item_cb(obs_scene_t*, obs_sceneitem_t* item, void* param) {
             }
             obs_data_release(st);
         }
+        return true;
+    }
+    if (is_system_capture_source_id(id)) {
+        obs_data_t* st = obs_source_get_settings(src);
+        if (st) {
+            int vcam_slot = parse_lanvid_vcam_slot_from_text(obs_data_get_string(st, "video_device_id"));
+            if (vcam_slot < 0) vcam_slot = parse_lanvid_vcam_slot_from_text(obs_data_get_string(st, "device_name"));
+            if (vcam_slot < 0) vcam_slot = parse_lanvid_vcam_slot_from_text(obs_data_get_string(st, "device"));
+            if (vcam_slot >= 0) {
+                if (ctx->out_slots) ctx->out_slots->insert(vcam_slot);
+                const uint32_t bound_sid = read_vcam_bound_stream_id(vcam_slot);
+                if (bound_sid != 0u && ctx->out_stream_ids) {
+                    ctx->out_stream_ids->insert(bound_sid);
+                }
+            }
+            obs_data_release(st);
+        }
     }
     return true;
 }
@@ -131,12 +244,13 @@ void collect_lanvid_slots_in_scene_impl(obs_scene_t* scene, CollectContext& ctx)
 }
 
 void collect_lanvid_slots_in_scene(obs_source_t* scene_src, std::set<int>& out_slots,
+                                   std::set<uint32_t>& out_stream_ids,
                                    std::set<obs_source_t*>& out_ullc_sources, int auto_slot_index) {
     if (!scene_src) return;
     obs_scene_t* scene = obs_scene_from_source(scene_src);
     if (!scene) return;
     std::set<obs_scene_t*> visited;
-    CollectContext ctx{&out_slots, &out_ullc_sources, &visited, auto_slot_index};
+    CollectContext ctx{&out_slots, &out_stream_ids, &out_ullc_sources, &visited, auto_slot_index};
     collect_lanvid_slots_in_scene_impl(scene, ctx);
 }
 
@@ -153,23 +267,25 @@ void sync_obs_tally_now(bool only_if_changed = false) {
 
     std::set<int> pgm_slots;
     std::set<int> pvw_slots;
+    std::set<uint32_t> pgm_stream_ids;
+    std::set<uint32_t> pvw_stream_ids;
     std::set<obs_source_t*> pgm_ullc;
     std::set<obs_source_t*> pvw_ullc;
 
     uint32_t active_scene_id = 0u;
     if (obs_source_t* pgm = obs_frontend_get_current_scene()) {
         active_scene_id = hash_scene_name(obs_source_get_name(pgm));
-        collect_lanvid_slots_in_scene(pgm, pgm_slots, pgm_ullc, first_streaming_slot);
+        collect_lanvid_slots_in_scene(pgm, pgm_slots, pgm_stream_ids, pgm_ullc, first_streaming_slot);
         obs_source_release(pgm);
     }
     if (obs_frontend_preview_program_mode_active()) {
         if (obs_source_t* pvw = obs_frontend_get_current_preview_scene()) {
-            collect_lanvid_slots_in_scene(pvw, pvw_slots, pvw_ullc, first_streaming_slot);
+            collect_lanvid_slots_in_scene(pvw, pvw_slots, pvw_stream_ids, pvw_ullc, first_streaming_slot);
             obs_source_release(pvw);
         }
     }
 
-    // BroadcastDAW v4.6 AFV1 (Audio Follows Video) lock-free SHM tally update (includes ULLC + Multi-Cam)
+    // BroadcastDAW v4.6 AFV1 (Audio Follows Video) lock-free SHM tally update (includes ULLC + Multi-Cam + VCam)
     publish_afv_tally_to_chrono_av(pgm_slots, pvw_slots, active_scene_id);
 
     // Publish OBS authoritative Program/Preview state into LanVidTallyArb_v1 (LV_TALLY_CTRL_OBS)
@@ -181,8 +297,16 @@ void sync_obs_tally_now(bool only_if_changed = false) {
         for (int s : pvw_slots) {
             if (s >= 0 && s < int(LV_TALLY_MAX_STREAMS)) arb_tallies[s] = uint8_t(LV_TALLY_PREVIEW);
         }
+        for (uint32_t sid : pvw_stream_ids) {
+            const uint32_t slot = lv_tally_arb_slot_for_stream(g_tally_arb_shm.view, sid);
+            if (slot < LV_TALLY_MAX_STREAMS) arb_tallies[slot] = uint8_t(LV_TALLY_PREVIEW);
+        }
         for (int s : pgm_slots) {
             if (s >= 0 && s < int(LV_TALLY_MAX_STREAMS)) arb_tallies[s] = uint8_t(LV_TALLY_PROGRAM);
+        }
+        for (uint32_t sid : pgm_stream_ids) {
+            const uint32_t slot = lv_tally_arb_slot_for_stream(g_tally_arb_shm.view, sid);
+            if (slot < LV_TALLY_MAX_STREAMS) arb_tallies[slot] = uint8_t(LV_TALLY_PROGRAM);
         }
         const uint64_t now_ns = lv_diag_mono_ns();
         lv_tally_arb_write_controller(g_tally_arb_shm.view, LV_TALLY_CTRL_OBS, g_tally_arb_epoch++,

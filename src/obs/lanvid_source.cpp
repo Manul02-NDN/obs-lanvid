@@ -65,6 +65,7 @@ constexpr const char* kPropSavedHasUllc   = "saved_camera_has_ullc";
 constexpr const char* kPropSavedOs        = "saved_camera_os";
 
 constexpr const char* kPropProtocol       = "protocol_codec";      // 0=Auto, 1=ULLC, 2=HEVC, 3=H.264
+constexpr const char* kPropImageProfile   = "image_profile";       // 0=Low-Light Clean (Auto 3DNR), 1=Studio Sharp, 2=Hardware HEVC
 constexpr const char* kPropOnAirKbps      = "ullc_on_air_kbps";    // 6000 .. 65000 kbps
 constexpr const char* kPropPreviewEco     = "ullc_preview_eco";    // bool (12 Mbps + Quasi-TDMA)
 constexpr const char* kPropResolution     = "ullc_resolution";     // 0=1080p, 1=720p
@@ -152,6 +153,7 @@ struct LanVidSourceData {
     std::string saved_os;
 
     int protocol_codec = 0;       // 0=Auto, 1=ULLC, 2=HEVC, 3=H.264
+    int image_profile = 0;        // 0=Low-Light Clean (Auto 3DNR), 1=Studio Sharp, 2=Hardware HEVC
     uint32_t on_air_kbps = 40000;
     bool preview_eco = false;
     int ullc_resolution = 0;      // 0=1080p, 1=720p
@@ -979,6 +981,7 @@ void src_get_defaults(obs_data_t* settings) {
     obs_data_set_default_bool(settings, kPropSavedHasUllc, true);
 
     obs_data_set_default_int(settings, kPropProtocol, 0);        // Auto (ULLC v12.2 when supported)
+    obs_data_set_default_int(settings, kPropImageProfile, 0);    // 0 = Clean Picture / Low-Light (Auto 3DNR)
     obs_data_set_default_int(settings, kPropOnAirKbps, 40000);   // 40 Mbps Studio HQ default (0 Wi-Fi bursts alongside NDI)
     obs_data_set_default_bool(settings, kPropPreviewEco, false); // Full L0+L1+L2 quality always by default!
     obs_data_set_default_int(settings, kPropResolution, 0);      // 1920x1080 (Full HD)
@@ -1037,6 +1040,7 @@ void src_update(void* data, obs_data_t* settings) {
         const std::string new_cam_sel = obs_data_get_string(settings, kPropCameraSelect);
         const std::string new_manual_ip = obs_data_get_string(settings, kPropManualIp);
         const int new_proto = int(obs_data_get_int(settings, kPropProtocol));
+        const int new_img_profile = std::clamp(int(obs_data_get_int(settings, kPropImageProfile)), 0, 2);
         const uint32_t new_on_air = uint32_t(std::clamp<long long>(obs_data_get_int(settings, kPropOnAirKbps), 3000, 80000));
         const bool new_pvw_eco = obs_data_get_bool(settings, kPropPreviewEco);
         const int new_res = int(obs_data_get_int(settings, kPropResolution));
@@ -1077,6 +1081,7 @@ void src_update(void* data, obs_data_t* settings) {
 
         if (new_cam_sel != d->camera_select || new_manual_ip != d->manual_ip ||
             s_uuid != d->saved_uuid || new_proto != d->protocol_codec ||
+            new_img_profile != d->image_profile ||
             new_on_air != d->on_air_kbps || new_pvw_eco != d->preview_eco ||
             new_res != d->ullc_resolution || new_fps != d->ullc_fps) {
             ++d->ullc_cfg_rev;
@@ -1090,7 +1095,8 @@ void src_update(void* data, obs_data_t* settings) {
         d->saved_lvsp_port = s_port ? s_port : 5029;
         d->saved_has_ullc = s_ullc;
         d->saved_os = s_os;
-        d->protocol_codec = new_proto;
+        d->protocol_codec = (new_proto == 0 && new_img_profile == 2) ? 2 : new_proto;
+        d->image_profile = new_img_profile;
         d->on_air_kbps = new_on_air;
         d->preview_eco = new_pvw_eco;
         d->ullc_resolution = new_res;
@@ -2164,9 +2170,16 @@ void src_deactivate(void* data) {
     }
 }
 
+enum gs_color_space src_get_color_space(void* /*data*/, size_t /*count*/,
+                                        const enum gs_color_space* /*preferred_spaces*/) {
+    return GS_CS_SRGB;
+}
+
 void src_video_render(void* data, gs_effect_t* effect) {
     auto* d = static_cast<LanVidSourceData*>(data);
-    if (!d || !effect) return;
+    if (!d) return;
+    gs_effect_t* draw_effect = effect ? effect : obs_get_base_effect(OBS_EFFECT_DEFAULT);
+    if (!draw_effect) return;
 
     int loss_mode = 0;
     {
@@ -2241,21 +2254,32 @@ void src_video_render(void* data, gs_effect_t* effect) {
             d->cur_height.store(cy, std::memory_order_relaxed);
 
             const bool tex_has_srgb_srv = (gs_texture_get_color_format(tex) == GS_BGRA);
-            const bool prev_srgb = gs_framebuffer_srgb_enabled();
-            gs_enable_framebuffer_srgb(tex_has_srgb_srv);
+            const bool previous = gs_framebuffer_srgb_enabled();
+            const char* tech_name = "Draw";
+            if (tex_has_srgb_srv) {
+                gs_enable_framebuffer_srgb(true);
+            } else if (gs_effect_get_technique(draw_effect, "DrawSrgbDecompress") != nullptr) {
+                tech_name = "DrawSrgbDecompress";
+                gs_enable_framebuffer_srgb(true);
+            } else {
+                gs_enable_framebuffer_srgb(false);
+            }
+
             gs_blend_state_push();
             gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
 
-            gs_eparam_t* const image = gs_effect_get_param_by_name(effect, "image");
+            gs_eparam_t* const image = gs_effect_get_param_by_name(draw_effect, "image");
             if (tex_has_srgb_srv) {
                 gs_effect_set_texture_srgb(image, tex);
             } else {
                 gs_effect_set_texture(image, tex);
             }
-            gs_draw_sprite(tex, 0, cx, cy);
+            while (gs_effect_loop(draw_effect, tech_name)) {
+                gs_draw_sprite(tex, 0, cx, cy);
+            }
 
             gs_blend_state_pop();
-            gs_enable_framebuffer_srgb(prev_srgb);
+            gs_enable_framebuffer_srgb(previous);
             return;
         }
     }
@@ -2293,12 +2317,14 @@ void src_video_render(void* data, gs_effect_t* effect) {
 
     if (!d->cpu_dyn_tex) return;
 
-    const bool prev_srgb = gs_framebuffer_srgb_enabled();
+    const bool previous = gs_framebuffer_srgb_enabled();
     gs_enable_framebuffer_srgb(true);
-    gs_eparam_t* const image = gs_effect_get_param_by_name(effect, "image");
+    gs_eparam_t* const image = gs_effect_get_param_by_name(draw_effect, "image");
     gs_effect_set_texture_srgb(image, d->cpu_dyn_tex);
-    gs_draw_sprite(d->cpu_dyn_tex, 0, d->cpu_tex_w, d->cpu_tex_h);
-    gs_enable_framebuffer_srgb(prev_srgb);
+    while (gs_effect_loop(draw_effect, "Draw")) {
+        gs_draw_sprite(d->cpu_dyn_tex, 0, d->cpu_tex_w, d->cpu_tex_h);
+    }
+    gs_enable_framebuffer_srgb(previous);
 }
 
 obs_properties_t* src_get_properties(void* data) {
@@ -2325,6 +2351,14 @@ obs_properties_t* src_get_properties(void* data) {
     obs_property_list_add_int(proto, obs_module_text("LanVid.Source.Protocol.Hevc"), 2);
     obs_property_list_add_int(proto, obs_module_text("LanVid.Source.Protocol.H264"), 3);
     obs_property_set_modified_callback2(proto, on_camera_or_proto_changed, d);
+
+    // 2b. 3-Mode Image Profile Selector (Clean Low-Light / Studio Sharp / Hardware HEVC)
+    obs_property_t* img_prof = obs_properties_add_list(
+        props, kPropImageProfile, obs_module_text("LanVid.Source.ImageProfile"),
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(img_prof, obs_module_text("LanVid.Source.ImageProfile.LowLight"), 0);
+    obs_property_list_add_int(img_prof, obs_module_text("LanVid.Source.ImageProfile.StudioSharp"), 1);
+    obs_property_list_add_int(img_prof, obs_module_text("LanVid.Source.ImageProfile.HardwareHevc"), 2);
 
     // 3. On-Air Bitrate + Preview Airtime Eco (12 Mbps + Quasi-TDMA)
     obs_property_t* br = obs_properties_add_list(
@@ -2483,7 +2517,7 @@ void register_lanvid_source() {
     obs_source_info info{};
     info.id = "lanvid_source";
     info.type = OBS_SOURCE_TYPE_INPUT;
-    info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_SRGB | OBS_SOURCE_DO_NOT_DUPLICATE;
+    info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_AUDIO | OBS_SOURCE_SRGB | OBS_SOURCE_DO_NOT_DUPLICATE;
     info.get_name = src_get_name;
     info.create = src_create;
     info.destroy = src_destroy;
@@ -2495,6 +2529,7 @@ void register_lanvid_source() {
     info.activate = src_activate;
     info.deactivate = src_deactivate;
     info.video_render = src_video_render;
+    info.video_get_color_space = src_get_color_space;
     obs_register_source(&info);
 }
 
