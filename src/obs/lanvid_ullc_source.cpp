@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "core/arch03_bridge_helpers.hpp"
 #include "core/color_match_bridge.hpp"
 #include "core/lanvid_backend.hpp"
 
@@ -58,6 +59,9 @@ struct UllcObsSourceData {
     uint32_t replace_cursor = 0;
     gs_texture_t* current_tex = nullptr;
     uint64_t last_seq = 0;
+    std::atomic<bool> current_kmt_is_fp16{false};
+    std::atomic<uint8_t> current_kmt_pixel_format{0u};
+    std::atomic<uint32_t> current_kmt_dxgi_format{kDxgiFormatB8G8R8A8Unorm};
 
     std::atomic<uint32_t> cur_width{1920};
     std::atomic<uint32_t> cur_height{1080};
@@ -281,8 +285,12 @@ void ullc_src_deactivate(void* data) {
     }
 }
 
-enum gs_color_space ullc_src_get_color_space(void* /*data*/, size_t /*count*/,
+enum gs_color_space ullc_src_get_color_space(void* data, size_t /*count*/,
                                              const enum gs_color_space* /*preferred_spaces*/) {
+    auto* d = static_cast<UllcObsSourceData*>(data);
+    if (d && d->current_kmt_is_fp16.load(std::memory_order_relaxed)) {
+        return GS_CS_SRGB_16F;
+    }
     return GS_CS_SRGB;
 }
 
@@ -301,6 +309,8 @@ void ullc_src_video_render(void* data, gs_effect_t* effect) {
         d->last_seq = slot_desc.frame_seq;
         d->cur_width.store(slot_desc.width, std::memory_order_relaxed);
         d->cur_height.store(slot_desc.height, std::memory_order_relaxed);
+        d->current_kmt_pixel_format.store(slot_desc.kmt_pixel_format, std::memory_order_relaxed);
+        d->current_kmt_dxgi_format.store(slot_desc.dxgi_format, std::memory_order_relaxed);
         d->current_tex = resolve_or_open_kmt_texture_gs(
             d, static_cast<uint32_t>(slot_desc.dxgi_shared_handle));
     }
@@ -314,32 +324,29 @@ void ullc_src_video_render(void* data, gs_effect_t* effect) {
     const uint32_t cx = d->cur_width.load(std::memory_order_relaxed);
     const uint32_t cy = d->cur_height.load(std::memory_order_relaxed);
 
-    // Honest linear sRGB pass:
-    //   - GS_BGRA has a hardware _SRGB SRV -> sample via gs_effect_set_texture_srgb + "Draw" with linear FB sRGB ON.
-    //   - GS_BGRA_UNORM (D3D11 KMT gs_texture_open_shared) has no _SRGB SRV -> decompress via "DrawSrgbDecompress"
-    //     while gs_enable_framebuffer_srgb(true) is active so OBS's linear/sRGB scene pass is bit-exact unity (0.00 LSB).
-    const bool tex_has_srgb_srv = (gs_texture_get_color_format(tex) == GS_BGRA);
+    const enum gs_color_format tex_fmt = gs_texture_get_color_format(tex);
+    const bool has_srgb_decomp = (gs_effect_get_technique(draw_effect, "DrawSrgbDecompress") != nullptr);
+    const KmtRenderPlan plan = plan_kmt_render(
+        d->current_kmt_pixel_format.load(std::memory_order_relaxed),
+        d->current_kmt_dxgi_format.load(std::memory_order_relaxed),
+        tex_fmt == GS_RGBA16F,
+        tex_fmt == GS_BGRA,
+        has_srgb_decomp);
+    d->current_kmt_is_fp16.store(plan.use_fp16_color_space, std::memory_order_relaxed);
+
     const bool previous = gs_framebuffer_srgb_enabled();
-    const char* tech_name = "Draw";
-    if (tex_has_srgb_srv) {
-        gs_enable_framebuffer_srgb(true);
-    } else if (gs_effect_get_technique(draw_effect, "DrawSrgbDecompress") != nullptr) {
-        tech_name = "DrawSrgbDecompress";
-        gs_enable_framebuffer_srgb(true);
-    } else {
-        gs_enable_framebuffer_srgb(false);
-    }
+    gs_enable_framebuffer_srgb(plan.enable_framebuffer_srgb);
 
     gs_blend_state_push();
     gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
 
     gs_eparam_t* const image = gs_effect_get_param_by_name(draw_effect, "image");
-    if (tex_has_srgb_srv) {
+    if (plan.use_srgb_srv) {
         gs_effect_set_texture_srgb(image, tex);
     } else {
         gs_effect_set_texture(image, tex);
     }
-    while (gs_effect_loop(draw_effect, tech_name)) {
+    while (gs_effect_loop(draw_effect, plan.technique_name)) {
         gs_draw_sprite(tex, 0, cx, cy);
     }
 

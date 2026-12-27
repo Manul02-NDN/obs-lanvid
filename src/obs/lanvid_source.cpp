@@ -42,6 +42,8 @@
 #endif
 
 #include "common/lv_chronosync_shm.h"
+#include "common/lv_tally_arb_shm.h"
+#include "core/arch03_bridge_helpers.hpp"
 #include "core/color_match_bridge.hpp"
 #include "core/lanvid_backend.hpp"
 #include "core/studio_shm_audio_reader.hpp"
@@ -65,6 +67,7 @@ constexpr const char* kPropSavedHasUllc   = "saved_camera_has_ullc";
 constexpr const char* kPropSavedOs        = "saved_camera_os";
 
 constexpr const char* kPropProtocol       = "protocol_codec";      // 0=Auto, 1=ULLC, 2=HEVC, 3=H.264
+constexpr const char* kPropPipelineProfile = "pipeline_profile";   // 0=Stage ULL (<=20ms), 1=Broadcast HQ (<=100ms, FP16)
 constexpr const char* kPropImageProfile   = "image_profile";       // 0=Low-Light Clean (Auto 3DNR), 1=Studio Sharp, 2=Hardware HEVC
 constexpr const char* kPropOnAirKbps      = "ullc_on_air_kbps";    // 6000 .. 65000 kbps
 constexpr const char* kPropPreviewEco     = "ullc_preview_eco";    // bool (12 Mbps + Quasi-TDMA)
@@ -75,6 +78,7 @@ constexpr const char* kPropAudioEnable    = "audio_enable";
 constexpr const char* kPropAudioRouting   = "audio_routing_bus";   // 0=Camera Mic (LVSP), 1=Auto Studio Bus, 2=CrossLink 256 Tap, 3=BroadcastDAW ChronoAV, 4=Legacy 64
 constexpr const char* kPropStudioStartCh  = "studio_bus_start_ch"; // 1..255
 constexpr const char* kPropMicSyncMs      = "mic_sync_offset_ms";  // -100 .. +150 ms
+constexpr const char* kPropAutoAvSync     = "auto_av_sync";        // bool: read effective_video_delay_us from LanVidTallyArb_v1 v3 SHM
 constexpr const char* kPropSyncDelay      = "multicam_sync_delay_frames"; // 0 .. 4 frames @ 60 fps (0 .. 66.7 ms)
 constexpr const char* kPropPhotonEst      = "photon_to_obs_est";
 constexpr const char* kPropStatus         = "stream_status";
@@ -153,6 +157,7 @@ struct LanVidSourceData {
     std::string saved_os;
 
     int protocol_codec = 0;       // 0=Auto, 1=ULLC, 2=HEVC, 3=H.264
+    int pipeline_profile = 0;     // 0=LV_PROFILE_STAGE_ULL (<=20ms), 1=LV_PROFILE_BROADCAST_HQ (<=100ms, FP16)
     int image_profile = 0;        // 0=Low-Light Clean (Auto 3DNR), 1=Studio Sharp, 2=Hardware HEVC
     uint32_t on_air_kbps = 40000;
     bool preview_eco = false;
@@ -161,6 +166,13 @@ struct LanVidSourceData {
     std::atomic<uint32_t> ullc_canvas_w{1920};
     std::atomic<uint32_t> ullc_canvas_h{1080};
     int mic_sync_ms = 45;
+    bool auto_av_sync = true;
+    std::atomic<bool> auto_av_sync_atomic{true};
+    std::atomic<int64_t> last_auto_av_sync_ns{0};
+    LvTallyArbHandle tally_arb_shm{};
+    std::atomic<bool> current_kmt_is_fp16{false};
+    std::atomic<uint8_t> current_kmt_pixel_format{0u};
+    std::atomic<uint32_t> current_kmt_dxgi_format{kDxgiFormatB8G8R8A8Unorm};
     uint64_t ullc_cfg_rev = 1;
     std::atomic<uint64_t> direct_audio_ts_ns{0};
 
@@ -424,6 +436,7 @@ void restart_direct_rx(LanVidSourceData* d) {
     stop_direct_rx(d);
     LV_ReceiverConfig cfg{};
     lv_sdk_receiver_config_default(&cfg);
+    int pipe_prof = 0;
     {
         std::lock_guard<std::mutex> lk(d->cfg_mu);
         std::snprintf(cfg.bind_ip, sizeof(cfg.bind_ip), "%s", d->bind_ip.empty() ? "0.0.0.0" : d->bind_ip.c_str());
@@ -437,6 +450,7 @@ void restart_direct_rx(LanVidSourceData* d) {
         cfg.enable_os_audio = d->os_audio ? 1 : 0;
         cfg.enable_discovery = d->enable_discovery ? 1 : 0;
         std::snprintf(cfg.device_name, sizeof(cfg.device_name), "%s", d->device_name.c_str());
+        pipe_prof = d->pipeline_profile;
     }
 
     std::lock_guard<std::mutex> lk(d->rx_mu);
@@ -444,6 +458,8 @@ void restart_direct_rx(LanVidSourceData* d) {
     if (!d->direct_rx) return;
     lv_receiver_set_video_callback(d->direct_rx, direct_video_cb, d);
     lv_receiver_set_audio_callback(d->direct_rx, direct_audio_cb, d);
+    lv_receiver_set_pipeline_profile(
+        d->direct_rx, static_cast<uint8_t>(pipe_prof ? LV_PROFILE_BROADCAST_HQ : LV_PROFILE_STAGE_ULL));
     const int rc = lv_sdk_receiver_start(d->direct_rx, &cfg);
     d->direct_running.store(rc == LV_OK, std::memory_order_release);
     if (rc == LV_OK) {
@@ -981,6 +997,7 @@ void src_get_defaults(obs_data_t* settings) {
     obs_data_set_default_bool(settings, kPropSavedHasUllc, true);
 
     obs_data_set_default_int(settings, kPropProtocol, 0);        // Auto (ULLC v12.2 when supported)
+    obs_data_set_default_int(settings, kPropPipelineProfile, 0); // 0 = Stage / Ultra-Low Latency (<= 20 ms)
     obs_data_set_default_int(settings, kPropImageProfile, 0);    // 0 = Clean Picture / Low-Light (Auto 3DNR)
     obs_data_set_default_int(settings, kPropOnAirKbps, 40000);   // 40 Mbps Studio HQ default (0 Wi-Fi bursts alongside NDI)
     obs_data_set_default_bool(settings, kPropPreviewEco, false); // Full L0+L1+L2 quality always by default!
@@ -991,6 +1008,7 @@ void src_get_defaults(obs_data_t* settings) {
     obs_data_set_default_int(settings, kPropAudioRouting, 0);    // 0 = Camera Microphone (LVSP) default
     obs_data_set_default_int(settings, kPropStudioStartCh, 1);   // Ch 1–2
     obs_data_set_default_int(settings, kPropMicSyncMs, 45);      // +45 ms Lip-Sync default for ULLC
+    obs_data_set_default_bool(settings, kPropAutoAvSync, true);  // Auto A/V Sync Offset from LanVidTallyArb_v1 v3 SHM
     obs_data_set_default_int(settings, kPropSyncDelay, 0);       // Gate M6.1: no multicam alignment delay
     obs_data_set_default_int(settings, kPropCamLens, -1);
     obs_data_set_default_int(settings, kPropCamZoomX100, 100);
@@ -1028,7 +1046,8 @@ void src_update(void* data, obs_data_t* settings) {
     if (!d) return;
 
     bool direct_changed = false;
-    int mode = 0, slot_idx = -1, conceal = 1, mic_sync_ms = 45, proto = 0;
+    int mode = 0, slot_idx = -1, conceal = 1, mic_sync_ms = 45, proto = 0, pipe_prof = 0;
+    bool auto_av_sync = true;
     double audio_buf_ms = 12.0;
     std::string pinned_ip;
     bool apply_playout = false;
@@ -1040,6 +1059,7 @@ void src_update(void* data, obs_data_t* settings) {
         const std::string new_cam_sel = obs_data_get_string(settings, kPropCameraSelect);
         const std::string new_manual_ip = obs_data_get_string(settings, kPropManualIp);
         const int new_proto = int(obs_data_get_int(settings, kPropProtocol));
+        const int new_pipe_prof = std::clamp(int(obs_data_get_int(settings, kPropPipelineProfile)), 0, 1);
         const int new_img_profile = std::clamp(int(obs_data_get_int(settings, kPropImageProfile)), 0, 2);
         const uint32_t new_on_air = uint32_t(std::clamp<long long>(obs_data_get_int(settings, kPropOnAirKbps), 3000, 80000));
         const bool new_pvw_eco = obs_data_get_bool(settings, kPropPreviewEco);
@@ -1049,6 +1069,8 @@ void src_update(void* data, obs_data_t* settings) {
             new_fps = 0;
         }
         mic_sync_ms = std::clamp(int(obs_data_get_int(settings, kPropMicSyncMs)), -100, 150);
+        auto_av_sync = obs_data_get_bool(settings, kPropAutoAvSync);
+        pipe_prof = new_pipe_prof;
 
         std::string s_uuid = obs_data_get_string(settings, kPropSavedUuid);
         std::string s_ip = obs_data_get_string(settings, kPropSavedIp);
@@ -1081,6 +1103,7 @@ void src_update(void* data, obs_data_t* settings) {
 
         if (new_cam_sel != d->camera_select || new_manual_ip != d->manual_ip ||
             s_uuid != d->saved_uuid || new_proto != d->protocol_codec ||
+            new_pipe_prof != d->pipeline_profile ||
             new_img_profile != d->image_profile ||
             new_on_air != d->on_air_kbps || new_pvw_eco != d->preview_eco ||
             new_res != d->ullc_resolution || new_fps != d->ullc_fps) {
@@ -1096,6 +1119,7 @@ void src_update(void* data, obs_data_t* settings) {
         d->saved_has_ullc = s_ullc;
         d->saved_os = s_os;
         d->protocol_codec = (new_proto == 0 && new_img_profile == 2) ? 2 : new_proto;
+        d->pipeline_profile = new_pipe_prof;
         d->image_profile = new_img_profile;
         d->on_air_kbps = new_on_air;
         d->preview_eco = new_pvw_eco;
@@ -1104,6 +1128,8 @@ void src_update(void* data, obs_data_t* settings) {
         d->ullc_canvas_w.store((new_res == 1) ? 1280u : 1920u, std::memory_order_relaxed);
         d->ullc_canvas_h.store((new_res == 1) ? 720u : 1080u, std::memory_order_relaxed);
         d->mic_sync_ms = mic_sync_ms;
+        d->auto_av_sync = auto_av_sync;
+        d->auto_av_sync_atomic.store(auto_av_sync, std::memory_order_relaxed);
         proto = new_proto;
 
         const int new_cam_lens = int(obs_data_get_int(settings, kPropCamLens));
@@ -1209,9 +1235,37 @@ void src_update(void* data, obs_data_t* settings) {
         pinned_ip = d->pinned_ip;
     }
 
-    // Apply hardware-accurate OBS audio Lip-Sync offset (-100 .. +150 ms)
+    // Apply hardware-accurate OBS audio Lip-Sync offset:
+    //   - When Auto A/V Sync Offset is enabled, read effective_video_delay_us from LanVidTallyArb_v1 v3 SHM (0 when stale).
+    //   - When disabled, use the manual Camera Mic sync offset slider (-100 .. +150 ms).
     if (d->source) {
-        obs_source_set_sync_offset(d->source, int64_t(mic_sync_ms) * 1'000'000LL);
+        if (auto_av_sync) {
+            int64_t auto_ns = 0;
+            if (!d->tally_arb_shm.view) {
+                (void)lv_tally_arb_open(&d->tally_arb_shm, 0);
+            }
+            if (d->tally_arb_shm.view) {
+                LvTallyArbShm arb_snap{};
+                if (lv_tally_arb_read_snapshot(d->tally_arb_shm.view, &arb_snap)) {
+                    const uint64_t steady_ns = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
+                    uint32_t sid = 0u;
+#if defined(_WIN32) && defined(OBS_LANVID_HAS_ULLC_D3D11)
+                    sid = d->active_stream_id.load(std::memory_order_relaxed);
+#endif
+                    if (sid == 0u) sid = d->active_cpu_lvsp_sid.load(std::memory_order_relaxed);
+                    const auto dec = compute_auto_av_sync_offset(&arb_snap, sid, steady_ns, true);
+                    auto_ns = dec.sync_offset_ns;
+                }
+            }
+            d->last_auto_av_sync_ns.store(auto_ns, std::memory_order_relaxed);
+            obs_source_set_sync_offset(d->source, auto_ns);
+        } else {
+            d->last_auto_av_sync_ns.store(0, std::memory_order_relaxed);
+            obs_source_set_sync_offset(d->source, int64_t(mic_sync_ms) * 1'000'000LL);
+        }
     }
 
 #if defined(_WIN32) && defined(OBS_LANVID_HAS_ULLC_D3D11)
@@ -1244,6 +1298,8 @@ void src_update(void* data, obs_data_t* settings) {
                 lv_receiver_set_concealment(d->direct_rx, conceal == 0 ? LV_CONCEALMENT_GRAY
                                                                        : LV_CONCEALMENT_PREV_FRAME);
                 lv_receiver_set_audio_target_ms(d->direct_rx, audio_buf_ms);
+                lv_receiver_set_pipeline_profile(
+                    d->direct_rx, static_cast<uint8_t>(pipe_prof ? LV_PROFILE_BROADCAST_HQ : LV_PROFILE_STAGE_ULL));
             }
         }
 #endif
@@ -1284,10 +1340,12 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
         auto last_standby_tally_scan = std::chrono::steady_clock::now() - std::chrono::seconds(2);
         TallyState cached_standby_tally = TallyState::Standby;
         uint64_t audio_ts_ns = 0;
+        auto last_auto_sync_poll = std::chrono::steady_clock::now() - std::chrono::seconds(1);
 
 #if defined(_WIN32) && defined(OBS_LANVID_HAS_ULLC_D3D11) && defined(OBS_LANVID_HAS_SDK)
         LvUllcPcClientHandle* lvsp_client = nullptr;
         uint16_t running_stream_id = 0;
+        int running_pipeline_profile = -1;
         std::string resolved_uuid;
         std::string resolved_ip;
         std::string resolved_name;
@@ -1334,10 +1392,10 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
 #endif
 
         while (!d->stop.load(std::memory_order_acquire)) {
-            int mode = 0, slot_cfg = -1, loss_mode = 0, proto = 0, ullc_res = 0, ullc_fps = 0;
+            int mode = 0, slot_cfg = -1, loss_mode = 0, proto = 0, pipe_prof = 0, ullc_res = 0, ullc_fps = 0;
             int audio_route = 0;
             uint32_t studio_start_ch = 1u;
-            bool audio_en = true, pvw_eco = true, saved_has_ullc = true;
+            bool audio_en = true, pvw_eco = true, saved_has_ullc = true, auto_av_sync = true;
             uint32_t on_air_kbps = 35000;
             uint64_t cfg_rev = 0;
             std::string cam_sel, manual_ip, s_uuid, s_ip, s_name;
@@ -1351,6 +1409,8 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                 audio_route = d->audio_routing_bus;
                 studio_start_ch = d->studio_bus_start_ch;
                 proto = d->protocol_codec;
+                pipe_prof = d->pipeline_profile;
+                auto_av_sync = d->auto_av_sync;
                 ullc_res = d->ullc_resolution;
                 ullc_fps = d->ullc_fps;
                 on_air_kbps = d->on_air_kbps;
@@ -1366,6 +1426,35 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
             }
 
             const auto loop_now = std::chrono::steady_clock::now();
+
+            // ARCH-03 Auto A/V Sync Offset: poll LanVidTallyArb_v1 v3 SHM at ~10 Hz and keep OBS sync_offset aligned.
+            if (auto_av_sync && d->source && (loop_now - last_auto_sync_poll) >= std::chrono::milliseconds(100)) {
+                last_auto_sync_poll = loop_now;
+                int64_t target_sync_ns = 0;
+                if (!d->tally_arb_shm.view) {
+                    (void)lv_tally_arb_open(&d->tally_arb_shm, 0);
+                }
+                if (d->tally_arb_shm.view) {
+                    LvTallyArbShm arb_snap{};
+                    if (lv_tally_arb_read_snapshot(d->tally_arb_shm.view, &arb_snap)) {
+                        const uint64_t steady_ns = static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(loop_now.time_since_epoch()).count());
+                        uint32_t sid = 0u;
+#if defined(_WIN32) && defined(OBS_LANVID_HAS_ULLC_D3D11)
+                        sid = d->active_stream_id.load(std::memory_order_relaxed);
+#endif
+                        if (sid == 0u) sid = d->active_cpu_lvsp_sid.load(std::memory_order_relaxed);
+                        const auto dec = compute_auto_av_sync_offset(&arb_snap, sid, steady_ns, true);
+                        target_sync_ns = dec.sync_offset_ns;
+                    }
+                }
+                const int64_t prev_ns = d->last_auto_av_sync_ns.load(std::memory_order_relaxed);
+                const int64_t diff_ns = (target_sync_ns >= prev_ns) ? (target_sync_ns - prev_ns) : (prev_ns - target_sync_ns);
+                if (diff_ns >= 500'000LL || (target_sync_ns == 0 && prev_ns != 0)) {
+                    d->last_auto_av_sync_ns.store(target_sync_ns, std::memory_order_relaxed);
+                    obs_source_set_sync_offset(d->source, target_sync_ns);
+                }
+            }
 
 #if defined(_WIN32) && defined(OBS_LANVID_HAS_ULLC_D3D11) && defined(OBS_LANVID_HAS_SDK)
             const std::string cam_key = cam_sel + "|" + manual_ip + "|" + s_uuid;
@@ -1480,8 +1569,8 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                                                     ? 0u
                                                     : lv_ullc_stream_id_from_uuid(resolved_uuid.c_str());
 
-                    if (target_sid != 0u && target_sid != running_stream_id) {
-                        close_lvsp_and_engine(true);
+                    if (target_sid != 0u && (target_sid != running_stream_id || pipe_prof != running_pipeline_profile)) {
+                        close_lvsp_and_engine(target_sid != running_stream_id);
                         d->active_stream_id.store(target_sid, std::memory_order_relaxed);
                         ullc::UllcD3d11ReceiverConfig ucfg{};
                         ucfg.stream_id = target_sid;
@@ -1490,9 +1579,13 @@ void* src_create(obs_data_t* settings, obs_source_t* source) {
                         ucfg.visible_height = (ullc_res == 1) ? 720u : 1080u;
                         ucfg.obs_required_luid = d->obs_device_luid;
                         ucfg.is_obs_host = true;
+                        ucfg.pipeline_profile = static_cast<uint8_t>(
+                            pipe_prof ? LV_PROFILE_BROADCAST_HQ : LV_PROFILE_STAGE_ULL);
+                        ucfg.output_fp16_surface = (pipe_prof == LV_PROFILE_BROADCAST_HQ);
 
                         if (d->ullc_engine.start(ucfg)) {
                             running_stream_id = target_sid;
+                            running_pipeline_profile = pipe_prof;
                             d->active_stream_id.store(target_sid, std::memory_order_relaxed);
                             d->ullc_started.store(true, std::memory_order_release);
                             d->ullc_engine.set_obs_tally_state(d->tally_state.load(std::memory_order_relaxed));
@@ -2101,6 +2194,7 @@ void src_destroy(void* data) {
     d->ullc_engine.stop();
     lv_chronosync_close(&d->csync_shm);
 #endif
+    lv_tally_arb_close(&d->tally_arb_shm);
     obs_enter_graphics();
     destroy_cpu_dyn_tex_gs(d);
 #if defined(_WIN32) && defined(OBS_LANVID_HAS_ULLC_D3D11)
@@ -2170,8 +2264,13 @@ void src_deactivate(void* data) {
     }
 }
 
-enum gs_color_space src_get_color_space(void* /*data*/, size_t /*count*/,
+enum gs_color_space src_get_color_space(void* data, size_t /*count*/,
                                         const enum gs_color_space* /*preferred_spaces*/) {
+    auto* d = static_cast<LanVidSourceData*>(data);
+    if (d && d->using_ullc_path.load(std::memory_order_relaxed) &&
+        d->current_kmt_is_fp16.load(std::memory_order_relaxed)) {
+        return GS_CS_SRGB_16F;
+    }
     return GS_CS_SRGB;
 }
 
@@ -2234,6 +2333,8 @@ void src_video_render(void* data, gs_effect_t* effect) {
             d->cur_width.store(d->ullc_canvas_w.load(std::memory_order_relaxed), std::memory_order_relaxed);
             d->cur_height.store(d->ullc_canvas_h.load(std::memory_order_relaxed), std::memory_order_relaxed);
             d->last_live_frame_ns.store(obs_now_ns(), std::memory_order_relaxed);
+            d->current_kmt_pixel_format.store(slot_desc.kmt_pixel_format, std::memory_order_relaxed);
+            d->current_kmt_dxgi_format.store(slot_desc.dxgi_format, std::memory_order_relaxed);
             d->current_kmt_tex = resolve_or_open_kmt_texture_gs(
                 d, static_cast<uint32_t>(slot_desc.dxgi_shared_handle));
         }
@@ -2253,28 +2354,29 @@ void src_video_render(void* data, gs_effect_t* effect) {
             d->cur_width.store(cx, std::memory_order_relaxed);
             d->cur_height.store(cy, std::memory_order_relaxed);
 
-            const bool tex_has_srgb_srv = (gs_texture_get_color_format(tex) == GS_BGRA);
+            const enum gs_color_format tex_fmt = gs_texture_get_color_format(tex);
+            const bool has_srgb_decomp = (gs_effect_get_technique(draw_effect, "DrawSrgbDecompress") != nullptr);
+            const KmtRenderPlan plan = plan_kmt_render(
+                d->current_kmt_pixel_format.load(std::memory_order_relaxed),
+                d->current_kmt_dxgi_format.load(std::memory_order_relaxed),
+                tex_fmt == GS_RGBA16F,
+                tex_fmt == GS_BGRA,
+                has_srgb_decomp);
+            d->current_kmt_is_fp16.store(plan.use_fp16_color_space, std::memory_order_relaxed);
+
             const bool previous = gs_framebuffer_srgb_enabled();
-            const char* tech_name = "Draw";
-            if (tex_has_srgb_srv) {
-                gs_enable_framebuffer_srgb(true);
-            } else if (gs_effect_get_technique(draw_effect, "DrawSrgbDecompress") != nullptr) {
-                tech_name = "DrawSrgbDecompress";
-                gs_enable_framebuffer_srgb(true);
-            } else {
-                gs_enable_framebuffer_srgb(false);
-            }
+            gs_enable_framebuffer_srgb(plan.enable_framebuffer_srgb);
 
             gs_blend_state_push();
             gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
 
             gs_eparam_t* const image = gs_effect_get_param_by_name(draw_effect, "image");
-            if (tex_has_srgb_srv) {
+            if (plan.use_srgb_srv) {
                 gs_effect_set_texture_srgb(image, tex);
             } else {
                 gs_effect_set_texture(image, tex);
             }
-            while (gs_effect_loop(draw_effect, tech_name)) {
+            while (gs_effect_loop(draw_effect, plan.technique_name)) {
                 gs_draw_sprite(tex, 0, cx, cy);
             }
 
@@ -2352,6 +2454,15 @@ obs_properties_t* src_get_properties(void* data) {
     obs_property_list_add_int(proto, obs_module_text("LanVid.Source.Protocol.H264"), 3);
     obs_property_set_modified_callback2(proto, on_camera_or_proto_changed, d);
 
+    // 2a. ARCH-03 Pipeline Profile (Stage ULL <= 20 ms vs Broadcast HQ <= 100 ms FP16)
+    obs_property_t* pipe_prof = obs_properties_add_list(
+        props, kPropPipelineProfile, obs_module_text("LanVid.Source.PipelineProfile"),
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(pipe_prof, obs_module_text("LanVid.Source.PipelineProfile.StageUll"),
+                              LV_PROFILE_STAGE_ULL);
+    obs_property_list_add_int(pipe_prof, obs_module_text("LanVid.Source.PipelineProfile.BroadcastHq"),
+                              LV_PROFILE_BROADCAST_HQ);
+
     // 2b. 3-Mode Image Profile Selector (Clean Low-Light / Studio Sharp / Hardware HEVC)
     obs_property_t* img_prof = obs_properties_add_list(
         props, kPropImageProfile, obs_module_text("LanVid.Source.ImageProfile"),
@@ -2413,6 +2524,7 @@ obs_properties_t* src_get_properties(void* data) {
     obs_property_set_modified_callback2(aud_rt, on_camera_or_proto_changed, d);
     obs_properties_add_int(props, kPropStudioStartCh, obs_module_text("LanVid.StudioAudio.StartChannel"), 1, 255, 1);
 
+    obs_properties_add_bool(props, kPropAutoAvSync, obs_module_text("LanVid.Source.AutoAvSync"));
     obs_properties_add_int_slider(props, kPropMicSyncMs, obs_module_text("LanVid.Source.MicSyncOffset"),
                                   -100, 150, 1);
     obs_property_t* sync_dly = obs_properties_add_int_slider(

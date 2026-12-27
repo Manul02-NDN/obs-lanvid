@@ -315,6 +315,19 @@ if(OBS_LANVID_BUILD_TESTS)
   endif()
   add_test(NAME test_obs_cfx_filter_host COMMAND test_obs_cfx_filter_host)
 
+  add_executable(test_arch03_av_lipsync_and_fp16_bridge tests/test_arch03_av_lipsync_and_fp16_bridge.cpp)
+  set_target_properties(test_arch03_av_lipsync_and_fp16_bridge PROPERTIES AUTOMOC OFF)
+  target_include_directories(test_arch03_av_lipsync_and_fp16_bridge PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_compile_definitions(test_arch03_av_lipsync_and_fp16_bridge PRIVATE
+    OBS_LANVID_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  if(MSVC)
+    target_compile_options(test_arch03_av_lipsync_and_fp16_bridge PRIVATE /W4 /WX /utf-8 /permissive- /wd4324)
+  else()
+    target_compile_options(test_arch03_av_lipsync_and_fp16_bridge PRIVATE -Wall -Wextra -Werror)
+  endif()
+  add_test(NAME test_arch03_av_lipsync_and_fp16_bridge COMMAND test_arch03_av_lipsync_and_fp16_bridge)
+
   if(OBS_LANVID_ENABLE_SDK AND OBS_LANVID_SDK_FOUND)
     add_executable(test_obs_lanvid_loopback tests/test_obs_lanvid_loopback.cpp)
     target_link_libraries(test_obs_lanvid_loopback PRIVATE lanvid_obs_ui)
