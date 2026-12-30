@@ -337,5 +337,11 @@ if(OBS_LANVID_BUILD_TESTS)
       )
     endif()
     add_test(NAME test_obs_lanvid_loopback COMMAND test_obs_lanvid_loopback)
+    if(WIN32)
+      set_tests_properties(test_obs_lanvid_loopback PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:C:/dev/LanVid/sdk-win64/bin;PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
+        TIMEOUT 30
+      )
+    endif()
   endif()
 endif()
