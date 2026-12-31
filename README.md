@@ -1,36 +1,53 @@
-# obs-lanvid — Cross-Platform OBS Studio Plugin for LanVid Protocol (v3.1.0)
+# obs-lanvid — Плагін Інтеграції Відеотракту `ULLC v12.2 / LanVid` та Аудіокомплексу `CrossLink / ChronoFX` для OBS Studio
 
-Cross-platform (**macOS, Windows, Linux**) OBS Studio plugin (OBS 30–32+, Qt 6) providing complete integration with the **LanVid Video Protocol (`LVSP v1` & `LVC DCT`, `H.264/H.265`, 2-channel stereo audio)**:
+[![Suite Release](https://img.shields.io/badge/LanVid_Suite-v6.5.0-0A84FF?style=flat-square&logo=github)](https://github.com/Manul02-NDN/lanvid/releases/latest)
+[![OBS Studio](https://img.shields.io/badge/OBS_Studio-30--32%2B_(Qt6)-302E31?style=flat-square&logo=obsstudio)](https://obsproject.com)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-- **OBS Source (`LanVid Source` / «Джерело LanVid»):** Multi-Cam Hub Slot (`:5006`) and Direct UDP Receiver (`:5000`), `VideoPlayoutBuffer` (Fixed/Adaptive, `5..250 ms`), 48 kHz stereo audio jitter buffer (`5..60 ms`), concealment, signal-loss handling, and automatic OBS PVW/PGM Tally sync.
-- **OBS Tool (`Інструменти → LanVid — Центр керування` / `Tools → LanVid Control Center`):** 7-section Qt 6 studio interface covering 100% of LanVid v3.0.0 settings & controls (Network + Dual-NIC 1+1 Failover + QR Pairing, Multi-Cam 1..16, Remote Camera Control & Bidirectional VideoConfigSync, Main/Preview Sender TX, Tally & Full-Duplex Intercom `:5022`, Multi-Cam ISO Recording + OS VideoBus, Live Telemetry & Diagnostics).
-- **OBS Dock (`LanVid Live Panel`):** Compact live-broadcast dock for Tally LEDs, Intercom PTT/All-Call, TX toggle, ISO REC + Timecode, and QR pairing.
-- **OBS Filter (`LanVid Dedicated Output`):** Attach a dedicated LanVid TX output to any individual OBS source or scene.
-- **Localization:** Full Ukrainian (`uk-UA`) and English (`en-US`) support synced with OBS locale + live language toggle.
+> **English Summary:** **obs-lanvid** (shipped in **LanVid & CrossLink Studio Suite v6.5.0**) is the cross-platform (`Windows x64`, `macOS arm64`, `Linux x86_64`) OBS Studio 30–32+ plugin unifying low-latency `ULLC v12.2` / `LVSP v1` multi-camera video reception, 3-state PVW/PGM `Tally` arbitration, full-duplex `Intercom`, 256-channel `CrossLink` AoIP Broadcast Tap, `ChronoAV` automatic lip-sync with `BroadcastDAW`, and a native 4-slot **`ChronoFX Studio Rack (.cfx)`** audio filter hosting all 50 `.cfx` plugins directly inside OBS Studio.
 
-## Build, Test & Install (macOS)
+**obs-lanvid** — кросплатформний плагін для **OBS Studio (30–32+, Qt 6)**, який безшовно об'єднує бездротові й дротові відеокамери `LanVid / ULLC v12.2`, 256-канальний мережевий аудіотракт `CrossLink / BroadcastDAW` та студійну обробку звуку `ChronoFX (.cfx)` безпосередньо всередині OBS Studio. Автоматично встановлюється пакетом **[LanVid & CrossLink Studio Suite v6.5.0](https://github.com/Manul02-NDN/lanvid/releases/latest)**.
+
+---
+
+## Завантаження готових інсталяторів (`Suite v6.5.0`)
+
+- **Windows x64 (`SSE4.2+` / `AVX2`):** **[`LanVid-Suite-Windows-x64-Setup.exe`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-Windows-x64-Setup.exe)** (автоматично встановлює `obs-lanvid.dll` у каталог плагінів OBS Studio + автономний Центр керування `lanvid_obs_ui_preview.exe`)
+- **macOS (`Apple Silicon arm64`):** **[`LanVid-Suite-macOS.pkg`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-macOS.pkg)** · **[`LanVid-Suite-macOS.dmg`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-macOS.dmg)** (`obs-lanvid.plugin`)
+- **Linux (`x86_64`):** **[`lanvid-suite_amd64.deb`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/lanvid-suite_amd64.deb)** · **[`LanVid-Suite-Linux-x86_64.run`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-Linux-x86_64.run)** (`obs-lanvid.so`)
+
+---
+
+## Можливості плагіна в OBS Studio
+
+1. **Відеоджерела `LanVid Source` (`ULLC v12.2` Zero-Copy + `LVSP v1`):**
+   - Прийом до 16 мережевих камер (`LanVid Camera` на iOS/Android, [`LanVid Sender`](https://github.com/Manul02-NDN/LanVid-Sender)) з адаптивним `VideoPlayoutBuffer`, 16-біт/10-біт тональною точністю без постеризації в тінях та миттєвим перемиканням слотів.
+2. **Універсальний 3-становий арбітраж `Tally` (`STBY` / `PVW` / `PGM ON AIR`) та Дуплексний Інтерком:**
+   - Автоматично відстежує активні сцени Preview та Program в OBS Studio (включно з роботою через віртуальні камери `LanVid Cam 1..9`) і передає точний статус `Tally` на смартфони `LanVid Camera`, `LanVid Monitor` та белтпаки `LanVid Intercom`.
+3. **Аудіофільтр `ChronoFX Studio Rack (.cfx)` (4 слоти, 50 плагінів, `rt_alloc == 0`):**
+   - Дозволяє відкривати будь-які з **50 підписаних плагінів `.cfx`** (еквалайзери, шумозаглушення мовлення, компресори, автомікшер, лімітери `TruePeak`, `LUFS`-аналізатор) з їхнім повноцінним інтерактивним візуальним інтерфейсом просто на аудіоджерелах OBS Studio.
+4. **256-канальний міст `CrossLink Broadcast Tap` та автосинхрон `ChronoAV Lip-Sync`:**
+   - Прийом багатоканальних шин із `BroadcastDAW` / `CrossLink` / `ChronoOS v2.4.0` через спільну пам'ять та автоматичне вирівнювання затримки звуку відносно відеокадрів (`LanVid_ChronoSync_v1`).
+5. **Локалізація та зручність:**
+   - Повна українська (`uk-UA`) та англійська (`en-US`) локалізація, підтримка кириличних `UTF-16` шляхів конфігурацій і діагностики `.lvdiag`, вбудована док-панель `LanVid Live Panel` та вікно `Інструменти → LanVid — Центр керування`.
+
+---
+
+## Збірка з вихідного коду
+
+```powershell
+# Windows x64
+cmake --preset windows-x64 -DOBS_LANVID_ENABLE_SDK=ON
+cmake --build build-win64 --config Release --parallel
+ctest --test-dir build-win64 --output-on-failure
+```
 
 ```bash
+# macOS / Linux
 cmake --preset macos -DOBS_LANVID_ENABLE_SDK=ON
 cmake --build build-macos --parallel
 ctest --test-dir build-macos --output-on-failure
-cmake --build build-macos --target install-obs-macos
 ```
 
-## Standalone UI Launcher (Live SDK or Demo Preview)
-
-```bash
-# Live LanVid Video SDK v3.0.0 engine (real LAN Discovery, Multi-Cam :5006, Tally :5022, TX, ISO):
-QT_PLUGIN_PATH="$PWD/.deps/qt6/plugins" ./build-macos/lanvid_obs_ui_preview --live
-
-# Offline Demo/UI showcase mode:
-QT_PLUGIN_PATH="$PWD/.deps/qt6/plugins" ./build-macos/lanvid_obs_ui_preview
-```
-
-Options: `--live`, `--uk`, `--en`, `--light`, `--screenshot-dir <dir>`.
-
-## Cross-Platform Presets
-
-- **macOS:** `cmake --preset macos` or `cmake --preset macos-universal`
-- **Windows x64:** `cmake --preset windows-x64`
-- **Linux x86_64:** `cmake --preset linux-x86_64`
+## Ліцензія
+Вихідний код репозиторію поширюється за **[MIT License](LICENSE)** (ізольований як окремий процес/бібліотека від суверенних аудіорушіїв комплексу відповідно до архітектурної межі ліцензій).
