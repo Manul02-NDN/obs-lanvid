@@ -13,7 +13,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -38,9 +43,25 @@ int64_t now_steady_ns() {
 int main() {
     using namespace obs_lanvid;
 
-    constexpr const char* kTestDawSlot = "ObsTest_ChronoAV_v1";
-    constexpr const char* kTestTapSlot = "ObsTest_Broadcast_Tap";
-    constexpr const char* kTestLegSlot = "ObsTest_LegacyAudioBus_v1";
+#ifndef _WIN32
+    ::shm_unlink("/ObsTest_ChronoAV_v1");
+    ::shm_unlink("/ObsTest_Broadcast_Tap");
+    ::shm_unlink("/ObsTest_LegacyAudioBus_v1");
+    const unsigned pid = static_cast<unsigned>(::getpid());
+#else
+    const unsigned pid = 1u;
+#endif
+    const std::string daw_slot_s = "ObsT_AV_" + std::to_string(pid);
+    const std::string tap_slot_s = "ObsT_Tap_" + std::to_string(pid);
+    const std::string leg_slot_s = "ObsT_Leg_" + std::to_string(pid);
+    const char* kTestDawSlot = daw_slot_s.c_str();
+    const char* kTestTapSlot = tap_slot_s.c_str();
+    const char* kTestLegSlot = leg_slot_s.c_str();
+#ifndef _WIN32
+    ::shm_unlink(("/" + daw_slot_s).c_str());
+    ::shm_unlink(("/" + tap_slot_s).c_str());
+    ::shm_unlink(("/" + leg_slot_s).c_str());
+#endif
 
     daw::av::ChronoAvShmMapping daw_prod;
     crosslink::TapMapping       tap_prod;
@@ -158,5 +179,10 @@ int main() {
                 double(max_tap_err), double(rA.status().daw_lufs_m),
                 double(db->video_pipeline_latency_ns.load()) / 1e6);
     std::printf("%s test_obs_shm_audio_bus failures=%d\n", g_fails == 0 ? "PASS" : "FAIL", g_fails);
+#ifndef _WIN32
+    ::shm_unlink(("/" + daw_slot_s).c_str());
+    ::shm_unlink(("/" + tap_slot_s).c_str());
+    ::shm_unlink(("/" + leg_slot_s).c_str());
+#endif
     return g_fails == 0 ? 0 : 1;
 }
