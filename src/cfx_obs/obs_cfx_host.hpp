@@ -212,13 +212,13 @@ private:
     float    width_    = 880.0f;
     float    height_   = 540.0f;
     float    ui_scale_ = 1.0f;
+    std::string status_toast_;
+    std::vector<ObsCfxUiControl> controls_;
+#ifdef _WIN32
     int      hover_idx_ = -1;
     int      drag_knob_ = -1;
     int      drag_start_y_ = 0;
     float    drag_start_val_ = 0.5f;
-    std::string status_toast_;
-    std::vector<ObsCfxUiControl> controls_;
-#ifdef _WIN32
     void    *native_hwnd_ = nullptr;
 #endif
 };
