@@ -138,11 +138,16 @@ add_library(obs_cfx_host_lib STATIC
 )
 set_target_properties(obs_cfx_host_lib PROPERTIES POSITION_INDEPENDENT_CODE ON AUTOMOC OFF)
 target_include_directories(obs_cfx_host_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(WIN32)
+  target_link_libraries(obs_cfx_host_lib PUBLIC gdi32 dwmapi comdlg32 user32 shell32 ole32)
+endif()
 if(MSVC)
   target_compile_options(obs_cfx_host_lib PRIVATE /W4 /WX /utf-8 /permissive- /wd4324)
 else()
   target_compile_options(obs_cfx_host_lib PRIVATE -Wall -Wextra -Werror)
 endif()
+
+target_link_libraries(lanvid_obs_ui PUBLIC obs_cfx_host_lib)
 
 # ---- OBS Studio Plugin Module ----
 if(OBS_LANVID_BUILD_PLUGIN)

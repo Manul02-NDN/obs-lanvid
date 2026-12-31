@@ -8,7 +8,9 @@
 #include <QStackedWidget>
 #include <QTimer>
 #include <array>
+#include <memory>
 
+#include "cfx_obs/obs_cfx_host.hpp"
 #include "core/lanvid_backend.hpp"
 
 namespace obs_lanvid::ui {
@@ -25,8 +27,10 @@ class ControlCenterDialog : public QDialog {
     Q_OBJECT
 public:
     explicit ControlCenterDialog(ILanVidBackend& backend, bool dark_theme = true, QWidget* parent = nullptr);
+    ~ControlCenterDialog() override;
     void setDarkTheme(bool dark);
     void showQrModal();
+    void openCfxEditor();
     void selectPage(int index);
 
 private:
@@ -57,6 +61,8 @@ private:
     TelemetrySystemPage* page_telemetry_ = nullptr;
 
     QLabel* footer_lbl_ = nullptr;
+    std::unique_ptr<obs_lanvid::cfx::ObsCfxFilterChain> cfx_preview_chain_;
+    std::unique_ptr<obs_lanvid::cfx::ObsCfxEditorWindow> cfx_preview_editor_;
 };
 
 }  // namespace obs_lanvid::ui

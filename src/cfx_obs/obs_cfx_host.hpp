@@ -196,13 +196,27 @@ public:
 
     const std::vector<ObsCfxUiControl> &controls() const noexcept { return controls_; }
     uint32_t selected_slot() const noexcept { return selected_slot_; }
+    float    ui_scale() const noexcept { return ui_scale_; }
+    void     set_ui_scale(float s) noexcept;
+    bool     save_preset_file_utf8(const std::string &utf8_path) const;
+    bool     load_preset_file_utf8(const std::string &utf8_path);
+#ifdef _WIN32
+    void    *native_hwnd() const noexcept { return native_hwnd_; }
+    long long handle_win32_msg(void *hwnd, unsigned int msg, unsigned long long wp, long long lp);
+#endif
 
 private:
     ObsCfxFilterChain &chain_;
     bool     open_ = false;
     uint32_t selected_slot_ = 0u;
-    float    width_  = 860.0f;
-    float    height_ = 540.0f;
+    float    width_    = 880.0f;
+    float    height_   = 540.0f;
+    float    ui_scale_ = 1.0f;
+    int      hover_idx_ = -1;
+    int      drag_knob_ = -1;
+    int      drag_start_y_ = 0;
+    float    drag_start_val_ = 0.5f;
+    std::string status_toast_;
     std::vector<ObsCfxUiControl> controls_;
 #ifdef _WIN32
     void    *native_hwnd_ = nullptr;

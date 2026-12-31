@@ -29,6 +29,13 @@ ControlCenterDialog::ControlCenterDialog(ILanVidBackend& backend, bool dark_them
     resize(1160, 760);
     setMinimumSize(940, 620);
 
+    cfx_preview_chain_ = std::make_unique<obs_lanvid::cfx::ObsCfxFilterChain>(0u, 48000u);
+    cfx_preview_chain_->set_slot_plugin(0u, "VoicePure-RXLive");
+    cfx_preview_chain_->set_slot_plugin(1u, "SplitEsser-BreathControl");
+    cfx_preview_chain_->set_slot_plugin(2u, "CompStress-VCAPro");
+    cfx_preview_chain_->set_slot_plugin(3u, "TruePeak-MaximizerIRC5");
+    cfx_preview_editor_ = std::make_unique<obs_lanvid::cfx::ObsCfxEditorWindow>(*cfx_preview_chain_);
+
     buildUi();
     setDarkTheme(dark_theme_);
 
@@ -39,6 +46,16 @@ ControlCenterDialog::ControlCenterDialog(ILanVidBackend& backend, bool dark_them
         refreshAll();
     });
     timer_->start();
+}
+
+ControlCenterDialog::~ControlCenterDialog() {
+    if (cfx_preview_editor_) cfx_preview_editor_->close();
+}
+
+void ControlCenterDialog::openCfxEditor() {
+    if (cfx_preview_editor_) {
+        cfx_preview_editor_->open(true);
+    }
 }
 
 void ControlCenterDialog::buildUi() {
@@ -79,6 +96,7 @@ void ControlCenterDialog::buildUi() {
     preset_combo_->addItem(L("4K Studio Ethernet (HEVC + Fixed 33 мс)", "4K Studio Ethernet (HEVC + Fixed 33 ms)"),
                            int(WorkflowPreset::Studio4kEthernetHevc));
 
+    auto* cfx_btn = new QPushButton(L("ChronoFX (.cfx)", "ChronoFX (.cfx)"), header);
     auto* qr_btn = new QPushButton(L("QR-підключення", "QR Pairing"), header);
     qr_btn->setProperty("btn", "primary");
 
@@ -95,6 +113,7 @@ void ControlCenterDialog::buildUi() {
     hlay->addWidget(hub_status_badge_);
     hlay->addStretch();
     hlay->addWidget(preset_combo_);
+    hlay->addWidget(cfx_btn);
     hlay->addWidget(qr_btn);
     hlay->addWidget(lang_combo_);
     hlay->addWidget(theme_btn_);
@@ -199,6 +218,7 @@ void ControlCenterDialog::buildUi() {
         preset_combo_->setCurrentIndex(0);
     });
 
+    connect(cfx_btn, &QPushButton::clicked, this, [this]() { openCfxEditor(); });
     connect(qr_btn, &QPushButton::clicked, this, [this]() { showQrModal(); });
 
     connect(lang_combo_, &QComboBox::currentIndexChanged, this, [this]() {

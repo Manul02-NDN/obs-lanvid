@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <new>
 #include <vector>
@@ -198,12 +199,32 @@ int main() {
         ++failures;
     }
 
-    /* 6. Native Visual Editor open/close + overlaps == 0 + dead == 0 */
+    /* 6. Native Visual Editor open/close + overlaps == 0 (100% & 120% scale) + dead == 0 + Cyrillic .cfxpreset roundtrip (BUG_12) */
     obs_lanvid::cfx::ObsCfxEditorWindow editor(restored);
     editor.open(false); /* headless-safe open */
-    editor.layout(860.0f, 540.0f);
-    const int overlaps = editor.verify_zero_overlaps();
-    const int dead     = editor.audit_dead_controls();
+    editor.layout(880.0f, 540.0f);
+    const int overlaps_100 = editor.verify_zero_overlaps();
+    const int dead         = editor.audit_dead_controls();
+    editor.set_ui_scale(1.2f);
+    editor.layout(880.0f, 540.0f);
+    const int overlaps_120 = editor.verify_zero_overlaps();
+    const int overlaps     = overlaps_100 + overlaps_120;
+
+    std::error_code fs_ec;
+    const auto tmp_preset_dir = std::filesystem::temp_directory_path(fs_ec) / std::filesystem::path(u8"Тест_OBS_CFX_ЇЄҐ");
+    std::filesystem::create_directories(tmp_preset_dir, fs_ec);
+    const auto preset_u8 = (tmp_preset_dir / std::filesystem::path(u8"Пресет_Ведучий_Їєґ.cfxpreset")).u8string();
+    const std::string preset_utf8(reinterpret_cast<const char *>(preset_u8.data()), preset_u8.size());
+    restored.set_wet_mix(0.64f);
+    const bool preset_saved = editor.save_preset_file_utf8(preset_utf8);
+    restored.set_wet_mix(0.15f);
+    const bool preset_loaded = editor.load_preset_file_utf8(preset_utf8);
+    std::filesystem::remove_all(tmp_preset_dir, fs_ec);
+    if (!preset_saved || !preset_loaded || std::fabs(restored.wet_mix() - 0.64f) > 0.002f) {
+        std::fprintf(stderr, "FAIL: ObsCfxEditorWindow Cyrillic .cfxpreset roundtrip\n");
+        ++failures;
+    }
+
     editor.close();
     if (overlaps != 0 || dead != 0) {
         std::fprintf(stderr, "FAIL: editor overlaps=%d dead=%d\n", overlaps, dead);

@@ -732,6 +732,18 @@ bool SdkLanVidBackend::start_multicam(const MultiCamConfig& cfg) {
                 fixed = pit->second.second;
             }
             lv_multicam_set_slot_playout(mc_, i, delay_ms, fixed ? 1 : 0);
+
+            const double aud_ms = std::clamp(
+                slot_audio_target_ms_.count(i) ? slot_audio_target_ms_.at(i) : cfg.default_audio_target_ms,
+                5.0, 60.0);
+            const float aud_vol = std::clamp(
+                slot_audio_volume_.count(i) ? slot_audio_volume_.at(i) : 1.0f,
+                0.0f, 2.0f);
+            lv_multicam_set_slot_audio_config(mc_, i, aud_ms, aud_vol);
+
+            const ConcealmentMode conceal =
+                slot_conceal_.count(i) ? slot_conceal_.at(i) : cfg.default_conceal_mode;
+            lv_multicam_set_slot_concealment(mc_, i, int(conceal));
             auto rit = slot_relays_.find(i);
             if (rit != slot_relays_.end() && !rit->second.empty()) {
                 lv_multicam_clear_slot_relays(mc_, i);
