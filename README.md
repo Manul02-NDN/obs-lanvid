@@ -1,16 +1,16 @@
 # obs-lanvid — Плагін Інтеграції Відеотракту `ULLC v12.2 / LanVid` та Аудіокомплексу `CrossLink / ChronoFX` для OBS Studio
 
-[![Suite Release](https://img.shields.io/badge/LanVid_Suite-v6.5.0-0A84FF?style=flat-square&logo=github)](https://github.com/Manul02-NDN/lanvid/releases/latest)
+[![Suite Release](https://img.shields.io/badge/LanVid_Suite-v6.5.1-0A84FF?style=flat-square&logo=github)](https://github.com/Manul02-NDN/lanvid/releases/latest)
 [![OBS Studio](https://img.shields.io/badge/OBS_Studio-30--32%2B_(Qt6)-302E31?style=flat-square&logo=obsstudio)](https://obsproject.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-> **English Summary:** **obs-lanvid** (shipped in **LanVid & CrossLink Studio Suite v6.5.0**) is the cross-platform (`Windows x64`, `macOS arm64`, `Linux x86_64`) OBS Studio 30–32+ plugin unifying low-latency `ULLC v12.2` / `LVSP v1` multi-camera video reception, 3-state PVW/PGM `Tally` arbitration, full-duplex `Intercom`, 256-channel `CrossLink` AoIP Broadcast Tap, `ChronoAV` automatic lip-sync with `BroadcastDAW`, and a native 4-slot **`ChronoFX Studio Rack (.cfx)`** audio filter hosting all 50 `.cfx` plugins directly inside OBS Studio.
+> **English Summary:** **obs-lanvid** (shipped in **LanVid & CrossLink Studio Suite v6.5.1**) is the cross-platform (`Windows x64`, `macOS arm64`, `Linux x86_64`) OBS Studio 30–32+ plugin unifying low-latency `ULLC v12.2` / `LVSP v1` multi-camera video reception, 3-state PVW/PGM `Tally` arbitration, full-duplex `Intercom`, 256-channel `CrossLink` AoIP Broadcast Tap, `ChronoAV` automatic lip-sync with `BroadcastDAW`, and a native 4-slot **`ChronoFX Studio Rack (.cfx)`** audio filter hosting all 50 `.cfx` plugins directly inside OBS Studio.
 
-**obs-lanvid** — кросплатформний плагін для **OBS Studio (30–32+, Qt 6)**, який безшовно об'єднує бездротові й дротові відеокамери `LanVid / ULLC v12.2`, 256-канальний мережевий аудіотракт `CrossLink / BroadcastDAW` та студійну обробку звуку `ChronoFX (.cfx)` безпосередньо всередині OBS Studio. Автоматично встановлюється пакетом **[LanVid & CrossLink Studio Suite v6.5.0](https://github.com/Manul02-NDN/lanvid/releases/latest)**.
+**obs-lanvid** — кросплатформний плагін для **OBS Studio (30–32+, Qt 6)**, який безшовно об'єднує бездротові й дротові відеокамери `LanVid / ULLC v12.2`, 256-канальний мережевий аудіотракт `CrossLink / BroadcastDAW` та студійну обробку звуку `ChronoFX (.cfx)` безпосередньо всередині OBS Studio. Автоматично встановлюється пакетом **[LanVid & CrossLink Studio Suite v6.5.1](https://github.com/Manul02-NDN/lanvid/releases/latest)**.
 
 ---
 
-## Завантаження готових інсталяторів (`Suite v6.5.0`)
+## Завантаження готових інсталяторів (`Suite v6.5.1`)
 
 - **Windows x64 (`SSE4.2+` / `AVX2`):** **[`LanVid-Suite-Windows-x64-Setup.exe`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-Windows-x64-Setup.exe)** (автоматично встановлює `obs-lanvid.dll` у каталог плагінів OBS Studio + автономний Центр керування `lanvid_obs_ui_preview.exe`)
 - **macOS (`Apple Silicon arm64`):** **[`LanVid-Suite-macOS.pkg`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-macOS.pkg)** · **[`LanVid-Suite-macOS.dmg`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-macOS.dmg)** (`obs-lanvid.plugin`)
@@ -27,7 +27,7 @@
 3. **Аудіофільтр `ChronoFX Studio Rack (.cfx)` (4 слоти, 50 плагінів, `rt_alloc == 0`):**
    - Дозволяє відкривати будь-які з **50 підписаних плагінів `.cfx`** (еквалайзери, шумозаглушення мовлення, компресори, автомікшер, лімітери `TruePeak`, `LUFS`-аналізатор) з їхнім повноцінним інтерактивним візуальним інтерфейсом просто на аудіоджерелах OBS Studio.
 4. **256-канальний міст `CrossLink Broadcast Tap` та автосинхрон `ChronoAV Lip-Sync`:**
-   - Прийом багатоканальних шин із `BroadcastDAW` / `CrossLink` / `ChronoOS v2.4.0` через спільну пам'ять та автоматичне вирівнювання затримки звуку відносно відеокадрів (`LanVid_ChronoSync_v1`).
+   - Прийом багатоканальних шин із `BroadcastDAW` / `CrossLink` / `ChronoOS v2.4.1` через спільну пам'ять та автоматичне вирівнювання затримки звуку відносно відеокадрів (`LanVid_ChronoSync_v1`).
 5. **Локалізація та зручність:**
    - Повна українська (`uk-UA`) та англійська (`en-US`) локалізація, підтримка кириличних `UTF-16` шляхів конфігурацій і діагностики `.lvdiag`, вбудована док-панель `LanVid Live Panel` та вікно `Інструменти → LanVid — Центр керування`.
 
